@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self' blob:; font-src 'self' data:;" />
+    <title>TD Node IDE</title>
+    <link rel="stylesheet" href="vendor/xterm.css" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header id="titlebar">
+      <div class="brand">TD&nbsp;<span>Node IDE</span></div>
+      <button id="claudeBtn" class="btn" title="Open Claude Code to modify the patch">Claude ▸</button>
+      <button id="updateBtn" class="btn primary" title="Evaluate the DSL and apply it to TD (⌥⏎ / ⌘⏎)">Update</button>
+      <span id="dslStatus" class="dsl-status"></span>
+      <button class="status" id="status" title="Engine — click for options">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">connecting…</span>
+        <span id="latency" class="latency"></span>
+      </button>
+      <div id="statusMenu" class="menu hidden">
+        <button data-act="reload">Reload from TD</button>
+        <button data-act="settings">Settings…</button>
+        <div class="menu-sep"></div>
+        <button data-act="toggle" id="menuToggle">Disconnect</button>
+      </div>
+    </header>
+
+    <main id="workspace">
+      <aside id="palette">
+        <div class="palette-title">Operators</div>
+        <div id="palette-list"><!-- built from OP_DEFS, replaced by TD catalog on connect --></div>
+      </aside>
+
+      <section id="canvas-wrap">
+        <canvas id="graph"></canvas>
+        <div id="breadcrumb"></div>
+        <div id="hint">Tab: add op · drag: wire / box-select · click wire+Del: unwire · F: fit · ⌘Z undo · scroll zoom · space+drag pan</div>
+        <div id="searchOverlay" class="overlay hidden">
+          <input id="searchInput" type="text" placeholder="Add operator…  (type to filter)" />
+          <div id="searchResults"></div>
+        </div>
+      </section>
+
+      <aside id="inspector">
+        <div id="viewer" class="hidden">
+          <div class="inspector-title">Viewer</div>
+          <div id="viewer-frame"><canvas id="viewer-canvas"></canvas></div>
+        </div>
+        <div class="inspector-title">Inspector</div>
+        <div id="inspector-body"><div class="empty">No node selected</div></div>
+      </aside>
+
+      <aside id="claude-dock" class="hidden">
+        <div class="dock-head">
+          <span class="dock-title">Claude Code</span>
+          <span id="claudeStatus" class="dock-status"></span>
+          <span class="dock-spacer"></span>
+          <button id="claudeRefresh" class="btn small" title="Re-read patch from TD after Claude edits">⟳ TD</button>
+          <button id="claudeClose" class="btn small" title="Close panel">✕</button>
+        </div>
+        <div id="term"></div>
+      </aside>
+
+      <aside id="dsl-dock" class="hidden">
+        <div id="dsl-editor"></div>
+        <div id="dsl-error" class="dsl-error hidden"></div>
+      </aside>
+    </main>
+
+    <footer id="console">
+      <div class="console-title">Engine log</div>
+      <div id="log"></div>
+    </footer>
+
+    <div id="settingsOverlay" class="overlay hidden">
+      <div class="panel">
+        <div class="panel-title">Connection</div>
+        <label>Host <input id="cfgHost" type="text" value="127.0.0.1" /></label>
+        <label>Port <input id="cfgPort" type="number" value="9980" /></label>
+        <label>Target network <input id="cfgTarget" type="text" value="/project1" /></label>
+        <div class="panel-actions">
+          <button id="cfgCancel" class="btn">Cancel</button>
+          <button id="cfgSave" class="btn primary">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <input id="fileInput" type="file" accept="application/json" class="hidden" />
+    <!-- Shown while Esc is held: captures pan/zoom (mouse + trackpad) over the graph. -->
+    <div id="pan-overlay" class="hidden"></div>
+    <script src="vendor/xterm.js"></script>
+    <script src="vendor/addon-fit.js"></script>
+    <script src="dsl.js"></script>
+    <script src="renderer.js"></script>
+  </body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "name": "td-node-ide",
+  "version": "0.1.0",
+  "description": "A custom IDE that replaces the TouchDesigner node editor while using TouchDesigner as the underlying engine.",
+  "main": "src/main/main.js",
+  "scripts": {
+    "prestart": "node tools/vendor.js",
+    "start": "electron .",
+    "dev": "node tools/vendor.js && electron . --enable-logging",
+    "mock-td": "node tools/mock-td-server.js",
+    "mcp": "node tools/td-mcp-server.js",
+    "test": "node tools/test.js && node tools/test-mcp.js && node tools/test-dsl.js"
+  },
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "monaco-editor": "^0.52.2",
+    "node-pty": "^1.1.0",
+    "ws": "^8.21.1"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "^3.6.1",
+    "electron": "^33.0.0"
+  }
+}
