@@ -3,7 +3,11 @@ const WebSocket = require('ws');
 
 // Verbs that only read from the engine — they must NOT touch the graph mirror
 // and are meaningless without a live socket (no stub ack).
-const QUERY_OPS = new Set(['describeOp', 'thumbnail', 'snapshot', 'listOpTypes', 'pollDirty']);
+const QUERY_OPS = new Set(['describeOp', 'describeType', 'thumbnail', 'snapshot', 'listOpTypes', 'pollDirty', 'chopData']);
+
+// Control/signaling verbs that forward to TD but never touch the graph mirror
+// (WebRTC viewer negotiation). Like queries, they have no meaningful stub ack.
+const PASSTHROUGH_OPS = new Set(['rtcStart', 'rtcAnswer', 'rtcIce', 'rtcStop', 'atlasSet', 'reloadCallbacks']);
 
 /**
  * TDBridge — the seam between this custom editor and the TouchDesigner engine.
@@ -181,9 +185,10 @@ class TDBridge extends EventEmitter {
       return { ok: false, error: 'command must be an object' };
     }
     const isQuery = QUERY_OPS.has(command.op);
+    const isPassthrough = PASSTHROUGH_OPS.has(command.op);
 
-    // 1) mutations update the in-memory mirror (queries never do).
-    if (!isQuery) {
+    // 1) mutations update the in-memory mirror (queries/signaling never do).
+    if (!isQuery && !isPassthrough) {
       const applied = this._applyToMirror(command);
       if (applied.ok === false) return applied;
     }
@@ -192,8 +197,8 @@ class TDBridge extends EventEmitter {
     if (this.ws && this.connected && this.ws.readyState === WebSocket.OPEN) {
       return this._sendOverSocket(command);
     }
-    // Queries have no meaningful stub answer — the caller falls back locally.
-    if (isQuery) return { ok: false, error: 'not connected', transport: 'stub' };
+    // Queries/signaling have no meaningful stub answer — caller falls back.
+    if (isQuery || isPassthrough) return { ok: false, error: 'not connected', transport: 'stub' };
     this.emit('event', { kind: 'ack', command, transport: 'stub' });
     return { ok: true, command, transport: 'stub' };
   }

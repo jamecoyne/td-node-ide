@@ -69,6 +69,16 @@ function apply(cmd) {
       graph.connections = graph.connections.filter(
         (c) => !(c.net === net && (c.from === cmd.id || c.to === cmd.id)));
       return { ok: true };
+    // WebRTC viewer signaling: the mock has no media pipeline, so decline the
+    // start with an "unsupported" error (the editor disables WebRTC for the
+    // session and keeps its JPEG previews) and no-op the rest.
+    case 'rtcStart':
+    case 'atlasSet':
+      return { ok: false, error: 'webrtc unsupported in mock' };
+    case 'rtcAnswer':
+    case 'rtcIce':
+    case 'rtcStop':
+      return { ok: true };
     default:
       return { ok: false, error: `unknown op ${cmd.op}` };
   }
@@ -141,7 +151,38 @@ function pollDirty(cmd) {
   return { dirty: [tops[dirtyRot++ % tops.length]] };
 }
 
-const QUERIES = { describeOp: describe, thumbnail, snapshot, listOpTypes: () => ({ catalog: CATALOG }), pollDirty };
+// Fake CHOP channels: single-sample value CHOPs animate (LFO-like) so the
+// editor's live waveform visualizer has something to draw offline.
+function chopData(cmd) {
+  const net = cmd.network || DEFAULT_NET;
+  const ids = cmd.ids || (cmd.id ? [cmd.id] : []);
+  const t = Date.now() / 1000;
+  const data = {};
+  for (const id of ids) {
+    const o = graph.ops[key(net, id)];
+    if (!o || o.family !== 'CHOP') continue;
+    const seed = [...id].reduce((a, c) => a + c.charCodeAt(0), 0);
+    // "pattern"/"wave" ids are non-time-sliced buffers; everything else is a
+    // time-sliced value (LFO-like) that animates.
+    const ts = !/pattern|wave/.test(id);
+    if (ts) {
+      const nch = 1 + (seed % 3);
+      data[id] = {
+        timeSlice: true, numSamples: 1, numChans: nch,
+        channels: Array.from({ length: nch }, (_, ci) => ({
+          name: 'chan' + (ci + 1),
+          vals: [Math.sin(t * (1 + ci * 0.5) + seed) * (0.5 + 0.5 * ((seed >> ci) & 1))],
+        })),
+      };
+    } else {
+      const buf = Array.from({ length: 120 }, (_, i) => Math.sin((i / 120) * Math.PI * 4 + t * 3));
+      data[id] = { timeSlice: false, numSamples: 120, numChans: 1, channels: [{ name: 'chan1', vals: buf }] };
+    }
+  }
+  return { data };
+}
+
+const QUERIES = { describeOp: describe, thumbnail, snapshot, listOpTypes: () => ({ catalog: CATALOG }), pollDirty, chopData };
 
 const wss = new WebSocketServer({ port: PORT });
 console.log(`[mock-td] listening on ws://127.0.0.1:${PORT}`);

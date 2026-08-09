@@ -15,6 +15,9 @@ contextBridge.exposeInMainWorld('td', {
   // Fetch the engine-side view of the current graph.
   getState: () => ipcRenderer.invoke('td:getState'),
 
+  // Push the current webserver_callbacks.py into TD and restart the server.
+  reloadCallbacks: () => ipcRenderer.invoke('td:reloadCallbacks'),
+
   // Subscribe to connection status changes.
   onStatus: (cb) => {
     const handler = (_e, status) => cb(status);

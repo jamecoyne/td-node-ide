@@ -13,6 +13,7 @@
   --dat: #FF006E;
   --mat: #FEE440;
   --wire: #6b6b6b;
+  --console-h: 150px;   /* engine-log height; adjustable by dragging its top edge */
 }
 
 * { box-sizing: border-box; }
@@ -104,7 +105,7 @@ html, body {
 #workspace {
   display: grid;
   grid-template-columns: 180px 1fr 260px;
-  height: calc(100% - 42px - 150px);
+  height: calc(100% - 42px - var(--console-h));
   position: relative;   /* anchor for the code-mode overlay */
 }
 #workspace.claude-open { grid-template-columns: 180px 1fr 260px 440px; }
@@ -297,8 +298,36 @@ input.expr { font-family: "SF Mono", Menlo, monospace; color: #9ecbff !important
 
 /* viewer */
 #viewer { margin-bottom: 14px; }
-#viewer-frame { border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #141414; }
+#viewer-frame { position: relative; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #141414; }
 #viewer-canvas { display: block; width: 100%; }
+/* Floating live-preview panel — top level, so it shows in code mode too where
+   the inspector (and its viewer) is hidden. Draggable by its header. */
+#preview-float {
+  position: fixed; right: 16px; bottom: calc(var(--console-h) + 20px);
+  width: 260px; z-index: 200;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 10px 34px rgba(0, 0, 0, 0.55); overflow: hidden;
+}
+#preview-float.hidden { display: none; }
+#preview-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 8px; background: var(--panel-2); cursor: move;
+  font-family: "SF Mono", Menlo, monospace; font-size: 11px; color: var(--text);
+  user-select: none;
+}
+#preview-title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#preview-close {
+  flex: 0 0 auto; background: none; border: none; color: var(--muted);
+  cursor: pointer; font-size: 12px; line-height: 1; padding: 2px 4px;
+}
+#preview-close:hover { color: var(--accent); }
+#viewer-video { display: block; width: 100%; height: auto; background: #000; }
+.viewer-badge {
+  font-size: 9px; letter-spacing: 0.06em; text-transform: uppercase;
+  color: #06D6A0; border: 1px solid #06D6A0; border-radius: 3px;
+  padding: 0 4px; margin-left: 6px; vertical-align: middle;
+}
+.viewer-badge.hidden { display: none; }
 
 /* overlays */
 .overlay {
@@ -340,13 +369,28 @@ input.expr { font-family: "SF Mono", Menlo, monospace; color: #9ecbff !important
 .panel-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 
 #console {
-  height: 150px;
+  height: var(--console-h);
   background: var(--panel);
   border-top: 1px solid var(--line);
-  padding: 8px 12px;
-  overflow-y: auto;
+  padding: 0 12px 8px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
-#log { font-family: "SF Mono", Menlo, monospace; font-size: 11px; line-height: 1.6; }
+/* Drag the top edge to resize; ⌘J hides/shows the whole panel. */
+#console-resize {
+  flex: 0 0 auto;
+  height: 7px;
+  margin: 0 -12px 2px;
+  cursor: ns-resize;
+}
+#console-resize:hover { background: var(--line); }
+body.console-hidden { --console-h: 0px; }
+body.console-hidden #console { display: none; }
+.console-title { flex: 0 0 auto; padding-top: 6px; }
+#log { flex: 1 1 auto; overflow-y: auto;
+  font-family: "SF Mono", Menlo, monospace; font-size: 11px; line-height: 1.6;
+  user-select: text; -webkit-user-select: text; cursor: text; }
 #log .l { color: var(--muted); }
 #log .l .t { color: var(--accent); }
 #log .l.err .t { color: #d1493f; }

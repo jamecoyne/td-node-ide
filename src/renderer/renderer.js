@@ -35,6 +35,7 @@ const previewable = (n) => n && (n.family === 'TOP' || n.family === 'COMP');
 // ---- Graph model ----------------------------------------------------------
 const nodes = new Map();   // id -> { id, type, family, x, y, pars, inlets, schema, thumb, error, warning }
 let edges = [];            // { from, to, inlet }
+let paramRefs = [];        // { from, to } — one node references another in a param expression
 let nextId = 1;
 const selected = new Set();
 let selectedEdge = null;   // a wire clicked for deletion
@@ -77,6 +78,7 @@ function mCreate(spec, sendEngine) {
     x: spec.x, y: spec.y, pars: { ...(spec.pars || {}) },
     inlets: spec.inlets || MULTI_IN[spec.type] || 1,
     schema: null, thumb: null, error: !!spec.error, warning: !!spec.warning,
+    errText: spec.errText || '', warnText: spec.warnText || '',
   };
   nodes.set(n.id, n);
   if (sendEngine) {
@@ -360,7 +362,19 @@ function draw() {
     if (!a || !b) continue;
     drawArrow(a, b, e === selectedEdge ? '#ffffff' : (FAMILY_COLOR[a.family] || '#888888'), e === selectedEdge);
   }
+  // parameter-reference links (dashed) — one node driving another's param
+  for (const r of paramRefs) {
+    const a = nodes.get(r.from), b = nodes.get(r.to);
+    if (!a || !b) continue;
+    if (edges.some((e) => e.from === r.from && e.to === r.to)) continue;   // already a data wire
+    drawRefLink(a, b);
+  }
   for (const n of nodes.values()) drawNode(n);
+  // connection labels (in{n}: source / → target) — hidden only when very zoomed out
+  if (view.scale > 0.4) for (const e of edges) {
+    const a = nodes.get(e.from), b = nodes.get(e.to);
+    if (a && b) drawEdgeLabels(a, b, e.inlet);
+  }
   ctx.restore();
 
   // marquee (screen space)
@@ -413,6 +427,59 @@ function drawArrow(a, b, color, sel) {
   ctx.closePath(); ctx.fill();
 }
 
+// Dashed link for a parameter reference (a node's expression driving another's
+// param). Deliberately distinct from solid, family-colored data wires: a thin
+// dashed lavender line with a small arrowhead into the referencing node.
+function drawRefLink(a, b) {
+  const ac = { x: a.x + NODE_W / 2, y: a.y + NODE_H / 2 };
+  const bc = { x: b.x + NODE_W / 2, y: b.y + NODE_H / 2 };
+  const p = borderPoint(a, bc.x, bc.y);
+  const q = borderPoint(b, ac.x, ac.y);
+  ctx.save();
+  ctx.strokeStyle = '#c792ea'; ctx.fillStyle = '#c792ea'; ctx.lineWidth = 1.5;
+  ctx.setLineDash([5, 4]);
+  ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke();
+  ctx.setLineDash([]);
+  const ang = Math.atan2(q.y - p.y, q.x - p.x), L = 9, spread = 0.5;
+  ctx.beginPath();
+  ctx.moveTo(q.x, q.y);
+  ctx.lineTo(q.x - L * Math.cos(ang - spread), q.y - L * Math.sin(ang - spread));
+  ctx.lineTo(q.x - L * Math.cos(ang + spread), q.y - L * Math.sin(ang + spread));
+  ctx.closePath(); ctx.fill();
+  if (view.scale > 0.5) {   // small ƒ badge at the midpoint so it reads as a param link
+    const mx = (p.x + q.x) / 2, my = (p.y + q.y) / 2;
+    ctx.font = 'italic 10px "SF Mono", Menlo, monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(8,8,8,0.86)'; ctx.fillRect(mx - 6, my - 6, 12, 12);
+    ctx.fillStyle = '#c792ea'; ctx.fillText('ƒ', mx, my + 0.5);
+    ctx.textAlign = 'left';
+  }
+  ctx.restore();
+}
+
+// Labels at each end of a connection: input "in{inlet}: {source}" at the
+// target, output "→ {target}" at the source, colored by the source op.
+function drawEdgeLabels(a, b, inlet) {
+  const ac = { x: a.x + NODE_W / 2, y: a.y + NODE_H / 2 };
+  const bc = { x: b.x + NODE_W / 2, y: b.y + NODE_H / 2 };
+  const p = borderPoint(a, bc.x, bc.y);   // leaves source
+  const q = borderPoint(b, ac.x, ac.y);   // enters target
+  const color = FAMILY_COLOR[a.family] || '#888888';
+  const lerp = (u, v, t) => ({ x: u.x + (v.x - u.x) * t, y: u.y + (v.y - u.y) * t });
+  drawLabel(`in${inlet}: ${a.id}`, lerp(q, p, 0.16), color);   // near the target's input
+  drawLabel(`→ ${b.id}`, lerp(p, q, 0.16), color);             // near the source's output
+}
+function drawLabel(text, at, color) {
+  ctx.font = '9px "SF Mono", Menlo, monospace';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const w = ctx.measureText(text).width, padX = 3, h = 12;
+  ctx.fillStyle = 'rgba(8,8,8,0.86)';
+  ctx.fillRect(at.x - w / 2 - padX, at.y - h / 2, w + padX * 2, h);
+  ctx.fillStyle = color;
+  ctx.fillText(text, at.x, at.y);
+  ctx.textAlign = 'left';
+}
+
 function drawNode(n) {
   const color = FAMILY_COLOR[n.family] || '#9d4edd';
   const isSel = selected.has(n.id);
@@ -425,7 +492,14 @@ function drawNode(n) {
   // preview area
   const px = n.x + 1, py = n.y + HEADER_H, pw = NODE_W - 2, ph = NODE_H - HEADER_H - 1;
   ctx.save(); ctx.beginPath(); ctx.rect(px, py, pw, ph); ctx.clip();
-  if (previewable(n) && n.thumb && n.thumb.complete) drawImageCover(n.thumb, px, py, pw, ph);
+  const cell = (previewable(n) && atlasReady(n.id)) ? atlasCellRect(n.id) : null;
+  if (cell) {
+    ctx.fillStyle = '#0d0d0d'; ctx.fillRect(px, py, pw, ph);       // letterbox bg
+    drawImageFitRect(atlasVideo, cell, px, py, pw, ph);           // fit whole texture, no crop
+  } else if (previewable(n) && n.thumb && n.thumb.complete) {
+    ctx.fillStyle = '#0d0d0d'; ctx.fillRect(px, py, pw, ph);
+    drawImageFitRect(n.thumb, { sx: 0, sy: 0, sw: n.thumb.width, sh: n.thumb.height }, px, py, pw, ph);
+  } else if (isChop(n)) drawChopViz(n, px, py, pw, ph);
   else {
     ctx.fillStyle = '#141414'; ctx.fillRect(px, py, pw, ph);
     ctx.fillStyle = '#333333'; ctx.font = '10px -apple-system, sans-serif'; ctx.textAlign = 'center';
@@ -468,12 +542,62 @@ function drawNode(n) {
   }
 }
 
-function drawImageCover(img, x, y, w, h) {
-  const ir = img.width / img.height, rr = w / h;
-  let sw, sh, sx, sy;
-  if (ir > rr) { sh = img.height; sw = sh * rr; sx = (img.width - sw) / 2; sy = 0; }
-  else { sw = img.width; sh = sw / rr; sx = 0; sy = (img.height - sh) / 2; }
-  ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h);
+// Fit a source sub-rect (e.g. an atlas cell) INSIDE the dest box, preserving
+// aspect (letterboxed) so the whole texture shows without cropping.
+// Pass the whole image as the rect for a full image.
+function drawImageFitRect(src, r, x, y, w, h) {
+  const sr = r.sw / r.sh, dr = w / h;
+  let dw, dh;
+  if (sr > dr) { dw = w; dh = w / sr; } else { dh = h; dw = h * sr; }
+  const dx = x + (w - dw) / 2, dy = y + (h - dh) / 2;
+  if (r.flipX) {
+    // mirror horizontally about the destination center so mirrored source reads upright
+    ctx.save();
+    ctx.translate(dx + dw / 2, 0); ctx.scale(-1, 1); ctx.translate(-(dx + dw / 2), 0);
+    ctx.drawImage(src, r.sx, r.sy, r.sw, r.sh, dx, dy, dw, dh);
+    ctx.restore();
+  } else {
+    ctx.drawImage(src, r.sx, r.sy, r.sw, r.sh, dx, dy, dw, dh);
+  }
+}
+
+const isChop = (n) => n && n.family === 'CHOP';
+const CHOP_COLORS = ['#06D6A0', '#00BBF9', '#FEE440', '#FF006E', '#9D4EDD', '#ffffff', '#f5844d', '#3A0CA3'];
+
+// Live CHOP waveform: each channel's history (rolling for value CHOPs, or the
+// current sample buffer for multi-sample CHOPs) plotted, auto-scaled together.
+function drawChopViz(n, x, y, w, h) {
+  ctx.fillStyle = '#0d0d0d'; ctx.fillRect(x, y, w, h);
+  const chans = (n.chop && n.chop.channels) || [];
+  let mn = Infinity, mx = -Infinity;
+  for (const c of chans) for (const v of c.hist) { if (v < mn) mn = v; if (v > mx) mx = v; }
+  if (!isFinite(mn)) {
+    ctx.fillStyle = '#333333'; ctx.font = '10px -apple-system, sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('CHOP', x + w / 2, y + h / 2); ctx.textAlign = 'left'; return;
+  }
+  if (mn === mx) { mn -= 1; mx += 1; }
+  const pad = (mx - mn) * 0.1; mn -= pad; mx += pad;
+  const yOf = (v) => y + h - ((v - mn) / (mx - mn)) * h;
+  if (mn < 0 && mx > 0) {   // zero line
+    ctx.strokeStyle = '#242424'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, yOf(0)); ctx.lineTo(x + w, yOf(0)); ctx.stroke();
+  }
+  chans.forEach((c, ci) => {
+    const hist = c.hist; if (!hist || !hist.length) return;
+    ctx.strokeStyle = CHOP_COLORS[ci % CHOP_COLORS.length]; ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (hist.length === 1) { const hy = yOf(hist[0]); ctx.moveTo(x, hy); ctx.lineTo(x + w, hy); }  // single value → flat line
+    else for (let i = 0; i < hist.length; i++) {
+      const hx = x + (i / (hist.length - 1)) * w, hy = yOf(hist[i]);
+      i ? ctx.lineTo(hx, hy) : ctx.moveTo(hx, hy);
+    }
+    ctx.stroke();
+  });
+  // Mode badge: 'signal' = time-sliced moving value, 'buffer' = sample waveform.
+  ctx.fillStyle = n.chop.rolling ? '#06D6A0' : '#888888';
+  ctx.font = '8px "SF Mono", monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.fillText(n.chop.rolling ? 'signal' : 'buffer', x + 3, y + 3);
+  ctx.textBaseline = 'alphabetic';
 }
 // ===========================================================================
 //  Inspector (parameters, groups, expression mode)
@@ -485,6 +609,7 @@ async function ensureSchema(n) {
   n._schemaPending = false;
   if (res && res.ok && Array.isArray(res.pages)) {
     n.schema = res.pages; n.error = !!res.error; n.warning = !!res.warning;
+    n.errText = res.errorText || ''; n.warnText = res.warningText || '';
     if (selected.has(n.id) && selected.size === 1) renderInspector(n);
     draw();
   }
@@ -609,6 +734,7 @@ let viewerNodeId = null;
 function updateViewer(n) {
   viewerNodeId = previewable(n) ? n.id : null;
   viewerEl.classList.toggle('hidden', !viewerNodeId);
+  if (viewerNodeId) rtcStart(viewerNodeId); else rtcStop();
   paintViewer();
 }
 function paintViewer() {
@@ -624,10 +750,417 @@ function paintViewer() {
 }
 
 // ===========================================================================
+//  WebRTC live viewer — the selected node streams as a real-time video track
+//  from TouchDesigner (Video Stream Out TOP + WebRTC DAT), negotiated over the
+//  same WebSocket we use for commands. This replaces the ~2.5fps JPEG poll for
+//  the focused node with a sub-100ms hardware-decoded stream. Any failure
+//  (no WebRTC DAT, timeout, ICE failure) falls back cleanly to the JPEG viewer.
+//
+//  Signaling (TD is the offerer so its sendonly track is in the SDP):
+//    renderer → TD  cmd rtcStart  { id }             (ask TD to open + offer)
+//    TD → renderer  event rtc:offer { id, sdp }      (TD SDP offer, async)
+//    renderer → TD  cmd rtcAnswer { id, sdp }        (browser SDP answer)
+//    renderer ⇄ TD  rtcIce / rtc:ice { candidate }   (trickle ICE, both ways)
+//    renderer → TD  cmd rtcStop   { id }             (release the TD-side track)
+// ===========================================================================
+const viewerVideo = document.getElementById('viewer-video');
+const viewerBadge = document.getElementById('viewer-badge');
+const previewFloat = document.getElementById('preview-float');
+const previewTitle = document.getElementById('preview-title');
+const RTC_ANSWER_TIMEOUT_MS = 3500;
+
+const rtc = {
+  pc: null,               // active RTCPeerConnection
+  id: null,               // node id currently being streamed
+  pendingIce: [],         // remote candidates queued until the answer is applied
+  haveRemote: false,      // remote (answer) description applied?
+  supported: (typeof RTCPeerConnection === 'function'),
+  disabled: false,        // latched true after a hard failure → stop trying
+  seq: 0,                 // bumps on every start/stop to void in-flight async
+};
+
+function rtcAvailable() { return rtc.supported && !rtc.disabled && wsConnected; }
+
+// Optional signaling trace to the Engine log (set rtc.debug = true to diagnose a
+// stuck negotiation). Off by default.
+rtc.debug = false;
+function rlog(msg) { if (rtc.debug) log(`[rtc] ${msg}`); }
+
+// The direction attribute of the first video m-section in an SDP. TD's answer
+// MUST be sendonly/sendrecv for the browser to receive frames; recvonly or
+// inactive means TD attached no outbound track (the usual "connects but black").
+function sdpVideoDirection(sdp) {
+  let inVideo = false;
+  for (const l of (sdp || '').split(/\r?\n/)) {
+    if (l.startsWith('m=')) inVideo = l.startsWith('m=video');
+    else if (inVideo) { const m = l.match(/^a=(sendrecv|sendonly|recvonly|inactive)/); if (m) return m[1]; }
+  }
+  return '(none)';
+}
+
+// Report inbound video stats — the decisive test of whether TD is actually
+// sending frames. framesDecoded>0 → TD sends, issue (if any) is display-side;
+// framesDecoded==0 with bytes==0 → TD isn't sending pixels (VSO/track binding).
+async function rtcDiagStats(pc, seq) {
+  if (seq !== rtc.seq || !pc || pc.connectionState === 'closed') return;
+  try {
+    let inbound = null;
+    (await pc.getStats()).forEach((r) => {
+      if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) inbound = r;
+    });
+    if (inbound) {
+      rlog(`inbound video: frames=${inbound.framesReceived || 0} decoded=${inbound.framesDecoded || 0} `
+         + `bytes=${inbound.bytesReceived || 0} ${inbound.frameWidth || 0}x${inbound.frameHeight || 0}`);
+    } else rlog('no inbound-rtp video stats (TD is not sending)');
+    rlog(`video el: ${viewerVideo.videoWidth}x${viewerVideo.videoHeight} `
+       + `paused=${viewerVideo.paused} ready=${viewerVideo.readyState}`);
+    const vr = viewerVideo.getBoundingClientRect(), cs = getComputedStyle(viewerVideo);
+    rlog(`video box: ${Math.round(vr.width)}x${Math.round(vr.height)} display=${cs.display} `
+       + `floatHidden=${previewFloat.classList.contains('hidden')}`);
+  } catch (e) { rlog(`getStats failed: ${e.message}`); }
+}
+
+// Show/hide the floating live-preview panel (visible in every mode).
+function rtcShowVideo(on) {
+  if (on && rtc.id) previewTitle.textContent = rtc.id;
+  previewFloat.classList.toggle('hidden', !on);
+}
+
+// Tear down the current peer connection and revert the viewer to JPEG.
+function rtcStop(reason) {
+  const wasId = rtc.id;
+  rtc.seq++;                                     // invalidate any in-flight negotiation
+  if (rtc.pc) { try { rtc.pc.close(); } catch (_) {} }
+  rtc.pc = null; rtc.id = null; rtc.haveRemote = false; rtc.pendingIce = [];
+  try { viewerVideo.srcObject = null; } catch (_) {}
+  rtcShowVideo(false);
+  if (wasId && wsConnected) cmd({ op: 'rtcStop', id: wasId });   // free TD-side connection + TOP
+  if (reason && wasId) log(`viewer stream (${wasId}) stopped: ${reason}`);
+}
+
+// Begin streaming node `id` over WebRTC. No-op (keeps JPEG) when unavailable.
+//
+// TD is the OFFERER: its Video Stream Out TOP puts a sendonly video track in the
+// offer SDP, so the browser (answerer) reliably receives it. (Browser-offers-
+// recvonly connects but yields no track — TD can't add its outbound track to an
+// SDP answer.) So we just ask TD to start, then answer the offer it pushes back.
+async function rtcStart(id) {
+  if (!rtcAvailable()) return;
+  if (rtc.id === id && rtc.pc) return;           // already streaming this node
+  rtcStop();                                     // drop any previous stream
+  const seq = ++rtc.seq;
+  rtc.id = id;
+  let pc;
+  try {
+    pc = new RTCPeerConnection({ iceServers: [] });   // loopback: host candidates suffice
+  } catch (e) { rtc.disabled = true; rtc.id = null; log(`WebRTC unavailable: ${e.message}`, true); return; }
+  rtc.pc = pc;
+
+  pc.onicecandidate = (e) => {
+    if (seq !== rtc.seq) return;
+    if (e.candidate) cmd({ op: 'rtcIce', id, candidate: e.candidate.toJSON() });
+    else rlog('local ICE gathering complete');
+  };
+  pc.ontrack = (e) => {
+    if (seq !== rtc.seq) return;
+    rlog(`ontrack: kind=${e.track.kind} streams=${e.streams.length} muted=${e.track.muted}`);
+    viewerVideo.srcObject = e.streams[0] || new MediaStream([e.track]);
+    viewerVideo.play?.().catch((err) => rlog(`video.play rejected: ${err.message}`));
+    rtcShowVideo(true);
+    // Decisive check ~2s in: are frames actually arriving/decoding?
+    setTimeout(() => rtcDiagStats(pc, seq), 2000);
+  };
+  pc.oniceconnectionstatechange = () => { if (seq === rtc.seq) rlog(`ice: ${pc.iceConnectionState}`); };
+  pc.onconnectionstatechange = () => {
+    if (seq !== rtc.seq || rtc.pc !== pc) return;
+    const s = pc.connectionState;
+    rlog(`conn: ${s}`);
+    if (s === 'failed' || s === 'closed') rtcStop(s);   // 'disconnected' can recover
+
+  };
+  viewerVideo.onloadedmetadata = () => {
+    rlog(`video metadata: ${viewerVideo.videoWidth}x${viewerVideo.videoHeight}`);
+    // Pin the box to the stream's aspect so width:100% yields a real height.
+    if (viewerVideo.videoWidth) viewerVideo.style.aspectRatio = `${viewerVideo.videoWidth} / ${viewerVideo.videoHeight}`;
+  };
+
+  // Ask TD to open a connection and offer. Its offer arrives async as rtc:offer.
+  const res = await cmd({ op: 'rtcStart', id });
+  if (seq !== rtc.seq) return;
+  rlog(`rtcStart ack: ${res && res.ok ? 'conn=' + (res.conn || '?') : 'FAILED ' + (res && res.error)}`);
+  if (!res || res.ok === false) {
+    const err = (res && res.error) || 'no offer';
+    if (/webrtc dat|unknown op|unsupported/i.test(err)) {
+      rtc.disabled = true;
+      log(`WebRTC viewer unavailable (${err}); using JPEG previews`);
+    }
+    rtcStop();
+    return;
+  }
+  // Bound the wait for TD's offer; fall back to JPEG if it never comes.
+  setTimeout(() => {
+    if (seq === rtc.seq && rtc.pc === pc && !rtc.haveRemote) rtcStop('offer timeout');
+  }, RTC_ANSWER_TIMEOUT_MS);
+}
+
+// Answer the SDP offer pushed by TD, then flush any buffered ICE.
+async function rtcOnOffer(id, sdp) {
+  rlog(`offer received for ${id}; TD video direction=${sdpVideoDirection(sdp)}`);
+  if (!rtc.pc || rtc.id !== id || rtc.haveRemote) { rlog('offer ignored (stale/dup)'); return; }
+  const seq = rtc.seq;
+  try {
+    await rtc.pc.setRemoteDescription({ type: 'offer', sdp });
+    if (seq !== rtc.seq) return;
+    const answer = await rtc.pc.createAnswer();
+    if (seq !== rtc.seq) return;
+    await rtc.pc.setLocalDescription(answer);
+    rtc.haveRemote = true;                        // remote (offer) applied → ICE can flow
+    cmd({ op: 'rtcAnswer', id, sdp: answer.sdp });
+    rlog(`answer sent; flushing ${rtc.pendingIce.length} buffered ICE`);
+    for (const c of rtc.pendingIce.splice(0)) { try { await rtc.pc.addIceCandidate(c); } catch (_) {} }
+  } catch (e) { if (seq === rtc.seq) rtcStop(`bad offer: ${e.message}`); }
+}
+
+// Apply a remote ICE candidate pushed by TD (buffer until the offer is applied).
+async function rtcOnIce(id, candidate) {
+  if (!rtc.pc || rtc.id !== id || !candidate) return;
+  if (!rtc.haveRemote) { rtc.pendingIce.push(candidate); return; }
+  try { await rtc.pc.addIceCandidate(candidate); } catch (_) {}
+}
+
+// ===========================================================================
+//  Node-graph atlas — ONE WebRTC stream carrying every node's preview as a grid
+//  (Layout TOP in TD). Each node draws its cell from the atlas video onto the
+//  canvas, so N previews cost one encoder + one connection. Signaling reuses the
+//  rtc:offer / rtc:ice / rtcAnswer / rtcIce plumbing, keyed by ATLAS_ID.
+// ===========================================================================
+const ATLAS_ID = '__atlas__';
+const atlasVideo = document.getElementById('atlas-video');
+const atlas = {
+  pc: null, haveRemote: false, pendingIce: [], seq: 0,
+  live: false,               // frames arriving?
+  cells: null,               // node id -> [x,y,w,h] as fractions of the packed atlas
+  arW: 1, arH: 1,            // packed atlas aspect (to correct WebRTC's off-aspect frames)
+  cell: 192,
+  ids: [],                   // ordered ids TD placed
+  reqKey: '',                // last requested id set (change detection)
+  timer: 0,                  // redraw loop handle
+  flipY: false,
+  flipX: true,               // TD's Video Stream Out emits the frame horizontally mirrored
+};
+// Toggle from DevTools if the previews are in the wrong vertical/horizontal order:
+window.atlasFlip = () => { atlas.flipY = !atlas.flipY; draw(); return atlas.flipY; };
+window.atlasFlipX = () => { atlas.flipX = !atlas.flipX; draw(); return atlas.flipX; };
+
+// WebRTC can renegotiate the frame size mid-stream; log it and redraw so cells
+// track the new size. If the grid ever looks wrong right after one of these, the
+// logged dimensions tell us whether the aspect stayed cols:rows.
+atlasVideo.addEventListener('resize', () => {
+  if (!atlas.live) return;
+  const vw = atlasVideo.videoWidth, vh = atlasVideo.videoHeight;
+  const atlasAspect = (atlas.arW / atlas.arH).toFixed(3);
+  const vidAspect = vh ? (vw / vh).toFixed(3) : '?';
+  log(`atlas video resized → ${vw}×${vh} (video aspect ${vidAspect}, atlas aspect ${atlasAspect})`);
+  draw();
+});
+
+function previewableIds() { return [...nodes.values()].filter(previewable).map((n) => n.id); }
+
+function atlasStop(reason) {
+  atlas.seq++;
+  if (atlas.pc) { try { atlas.pc.close(); } catch (_) {} }
+  atlas.pc = null; atlas.haveRemote = false; atlas.pendingIce = []; atlas.live = false;
+  atlas.cells = null; atlas.ids = [];
+  try { atlasVideo.srcObject = null; } catch (_) {}
+  if (atlas.timer) { clearTimeout(atlas.timer); atlas.timer = 0; }
+  removeAtlasDebug();
+  atlas.reqKey = '';
+  if (reason && wsConnected) cmd({ op: 'rtcStop', id: ATLAS_ID });
+  if (reason) log(`atlas stopped: ${reason}`);
+  draw();
+}
+
+// Create the peer + handlers before asking TD to offer.
+function atlasBeginPeer() {
+  const seq = ++atlas.seq;
+  let pc;
+  try { pc = new RTCPeerConnection({ iceServers: [] }); }
+  catch (e) { rtc.disabled = true; log(`WebRTC unavailable: ${e.message}`, true); return false; }
+  atlas.pc = pc; atlas.haveRemote = false; atlas.pendingIce = [];
+  pc.onicecandidate = (e) => { if (seq === atlas.seq && e.candidate) cmd({ op: 'rtcIce', id: ATLAS_ID, candidate: e.candidate.toJSON() }); };
+  pc.ontrack = (e) => {
+    if (seq !== atlas.seq) return;
+    atlasVideo.srcObject = e.streams[0] || new MediaStream([e.track]);
+    atlasVideo.play?.().catch(() => {});
+    // Minimize the receiver's buffering so previews track edits in near-real-time
+    // instead of trailing ~1 edit behind. Without this the jitter buffer holds
+    // several frames, so every preview (they share this one stream) lags together.
+    try {
+      const r = e.receiver;
+      if (r) {
+        if ('playoutDelayHint' in r) r.playoutDelayHint = 0;
+        if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0;   // ms; newer Chromium
+      }
+    } catch (_) {}
+    atlas.live = true; atlasLoop();
+    setTimeout(() => log(`atlas video ${atlasVideo.videoWidth}×${atlasVideo.videoHeight} `
+      + `(packed atlas ${atlas.arW}×${atlas.arH})`), 1500);
+  };
+  pc.onconnectionstatechange = () => {
+    if (seq !== atlas.seq || atlas.pc !== pc) return;
+    const s = pc.connectionState;
+    // 'disconnected' is transient and often recovers — only tear down on terminal states.
+    if (s === 'failed' || s === 'closed') atlasStop(s);
+  };
+  return true;
+}
+
+// Send the desired id set; first call negotiates, later calls just re-tile.
+async function atlasSync() {
+  if (!rtcAvailable()) return;
+  const ids = previewableIds();
+  if (!ids.length) { if (atlas.pc) atlasStop('no previewable nodes'); return; }
+  atlas.reqKey = ids.join('|');           // remember what we asked for (avoids per-tick rebuilds)
+  const starting = !atlas.pc;
+  if (starting && !atlasBeginPeer()) return;
+  const seq = atlas.seq;
+  const res = await cmd({ op: 'atlasSet', ids, cell: atlas.cell });
+  if (seq !== atlas.seq) return;
+  if (!res || res.ok === false) {
+    const err = (res && res.error) || 'atlas failed';
+    if (/webrtc dat|unknown op|unsupported/i.test(err)) { rtc.disabled = true; log(`atlas unavailable (${err}); using JPEG previews`); }
+    atlasStop();
+    return;
+  }
+  atlas.cell = res.cell || atlas.cell;
+  atlas.ids = res.ids || ids;
+  atlas.cells = res.cells || null;             // {id: [x,y,w,h] fractions}
+  atlas.arW = res.atlasW || 1; atlas.arH = res.atlasH || 1;
+  log(`atlas: ${atlas.ids.length} previews, packed ${res.atlasW}×${res.atlasH}`
+    + (res.handlerVersion ? ` [TD v${res.handlerVersion}]` : ' [TD: OLD handler — Push callbacks to TD]'));
+  // The first attempt's offer reliably stalls (cold build); fail fast so the
+  // rebuild-retry (which connects) happens in ~2.5s instead of 9s.
+  if (starting) setTimeout(() => { if (seq === atlas.seq && atlas.pc && !atlas.haveRemote) atlasStop('offer timeout'); }, 2500);
+  draw();
+}
+
+// Re-sync only when the previewable id set actually changes (called from the
+// existing thumbnail tick, so we don't hook every mutation path).
+function atlasMaintain() {
+  if (!rtcAvailable()) return;
+  if (previewableIds().join('|') !== atlas.reqKey) atlasSync();   // only on a real change
+}
+
+async function atlasOnOffer(sdp) {
+  if (!atlas.pc || atlas.haveRemote) return;
+  const seq = atlas.seq;
+  try {
+    await atlas.pc.setRemoteDescription({ type: 'offer', sdp });
+    if (seq !== atlas.seq) return;
+    const ans = await atlas.pc.createAnswer();
+    if (seq !== atlas.seq) return;
+    await atlas.pc.setLocalDescription(ans);
+    atlas.haveRemote = true;
+    cmd({ op: 'rtcAnswer', id: ATLAS_ID, sdp: ans.sdp });
+    for (const c of atlas.pendingIce.splice(0)) { try { await atlas.pc.addIceCandidate(c); } catch (_) {} }
+  } catch (e) { if (seq === atlas.seq) atlasStop(`bad offer: ${e.message}`); }
+}
+
+async function atlasOnIce(candidate) {
+  if (!atlas.pc || !candidate) return;
+  if (!atlas.haveRemote) { atlas.pendingIce.push(candidate); return; }
+  try { await atlas.pc.addIceCandidate(candidate); } catch (_) {}
+}
+
+// Repaint the graph while the atlas is live so video frames land on the nodes.
+function atlasLoop() {
+  if (!atlas.live) return;
+  draw();
+  updateAtlasDebug();
+  atlas.timer = setTimeout(atlasLoop, 42);   // ~24fps
+}
+
+// ---- Debug view: the raw packed atlas frame + reported cell rects, pinned in
+// the Engine log, updated live. Shows exactly what TD is sending and where each
+// tile is, for diagnosing packing/aspect issues.
+let atlasDebugEl = null;
+function ensureAtlasDebug() {
+  if (atlasDebugEl) return atlasDebugEl;
+  const wrap = document.createElement('div');
+  wrap.id = 'atlas-debug';
+  wrap.style.cssText = 'position:sticky; top:0; z-index:2; background:var(--panel); padding:4px 0 6px; border-bottom:1px solid var(--line); margin-bottom:4px;';
+  wrap.innerHTML = '<div style="color:#06D6A0; font-size:9px; letter-spacing:.05em; text-transform:uppercase; margin-bottom:3px;">atlas debug</div>';
+  const c = document.createElement('canvas');
+  c.width = 260; c.height = 150;
+  c.style.cssText = 'display:block; border:1px solid var(--line); background:#000; max-width:100%;';
+  wrap.appendChild(c);
+  const logEl = document.getElementById('log');
+  logEl.insertBefore(wrap, logEl.firstChild);
+  atlasDebugEl = { wrap, canvas: c };
+  return atlasDebugEl;
+}
+function removeAtlasDebug() {
+  if (atlasDebugEl) { atlasDebugEl.wrap.remove(); atlasDebugEl = null; }
+}
+function updateAtlasDebug() {
+  const vw = atlasVideo.videoWidth, vh = atlasVideo.videoHeight;
+  if (!atlas.live || atlasVideo.readyState < 2 || !vw || !vh) return;
+  const { canvas: c } = ensureAtlasDebug();
+  const g = c.getContext('2d');
+  // fit the raw atlas frame into the debug canvas (preserve the video's aspect)
+  const ar = vw / vh, cr = c.width / c.height;
+  let dw = c.width, dh = c.height;
+  if (ar > cr) dh = c.width / ar; else dw = c.height * ar;
+  const dx = (c.width - dw) / 2, dy = (c.height - dh) / 2;
+  g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(atlasVideo, dx, dy, dw, dh);
+  // the grid region within the (possibly off-aspect) video
+  const atlasAR = atlas.arW / atlas.arH;
+  let gw = vw, gh = vh, gx = 0, gy = 0;
+  if (ar > atlasAR) { gw = vh * atlasAR; gx = (vw - gw) / 2; }
+  else if (ar < atlasAR) { gh = vw / atlasAR; gy = (vh - gh) / 2; }
+  const mx = (px) => dx + (px / vw) * dw, my = (py) => dy + (py / vh) * dh;
+  g.strokeStyle = '#333'; g.strokeRect(mx(gx), my(gy), (gw / vw) * dw, (gh / vh) * dh);  // crop region
+  g.font = '8px monospace'; g.textBaseline = 'top';
+  if (atlas.cells) for (const [id, f] of Object.entries(atlas.cells)) {
+    const fx = atlas.flipX ? (1 - f[0] - f[2]) : f[0];
+    const rx = gx + fx * gw, ry = gy + f[1] * gh, rw = f[2] * gw, rh = f[3] * gh;
+    g.strokeStyle = '#06D6A0'; g.lineWidth = 1;
+    g.strokeRect(mx(rx), my(ry), (rw / vw) * dw, (rh / vh) * dh);
+    g.fillStyle = '#06D6A0'; g.fillText(id, mx(rx) + 2, my(ry) + 2);
+  }
+}
+
+// Source sub-rect in the atlas video for a node, from TD's reported packing.
+// Each tile can be a different size; TD sends [x,y,w,h] as fractions of the
+// packed atlas. We center-crop the video to the atlas aspect first, so the
+// fractions stay valid even when WebRTC hands back an off-aspect frame.
+function atlasCellRect(id) {
+  const frac = atlas.cells && atlas.cells[id];
+  const vw = atlasVideo.videoWidth, vh = atlasVideo.videoHeight;
+  if (!frac || !vw || !vh) return null;
+  const atlasAR = atlas.arW / atlas.arH, vidAR = vw / vh;
+  let gw = vw, gh = vh, gx = 0, gy = 0;
+  if (vidAR > atlasAR) { gw = vh * atlasAR; gx = (vw - gw) / 2; }
+  else if (vidAR < atlasAR) { gh = vw / atlasAR; gy = (vh - gh) / 2; }
+  // The video is horizontally mirrored, so a node's content sits at the mirror of
+  // its cell x. Select that region (drawImageFitRect flips it back so the content
+  // reads upright). flipX carries into the rect so downstream draws match.
+  const fx = atlas.flipX ? (1 - frac[0] - frac[2]) : frac[0];
+  return { sx: gx + fx * gw, sy: gy + frac[1] * gh, sw: frac[2] * gw, sh: frac[3] * gh, flipX: atlas.flipX };
+}
+
+// True if a node's live atlas cell is ready to draw.
+function atlasReady(id) {
+  return atlas.live && atlasVideo.readyState >= 2 && !!(atlas.cells && atlas.cells[id]);
+}
+
+// ===========================================================================
 //  Mouse / keyboard
 // ===========================================================================
 canvas.addEventListener('mousedown', (ev) => {
   cancelViewAnim();   // manual interaction wins over an in-flight camera tween
+  hideNodeTooltip();
   const wx = toWorldX(ev.offsetX), wy = toWorldY(ev.offsetY);
   if (spaceDown || ev.button === 1) { drag = { kind: 'pan', sx: ev.offsetX, sy: ev.offsetY, ox: view.x, oy: view.y }; return; }
 
@@ -709,6 +1242,51 @@ canvas.addEventListener('wheel', (ev) => {
 
 let mouse = { x: 200, y: 150 };
 canvas.addEventListener('mousemove', (ev) => { mouse = { x: ev.offsetX, y: ev.offsetY }; });
+// Hover is detected on `window`, not the canvas: in code mode the canvas is
+// pointer-events:none, so it never sees mousemove. Window always does, and we
+// gate to the graph area via elementFromPoint.
+window.addEventListener('mousemove', updateNodeHover);
+
+// Hover tooltip showing an op's error/warning text (from TD's errors()/warnings()).
+let nodeTip = null;
+function ensureNodeTip() {
+  if (nodeTip) return nodeTip;
+  nodeTip = document.createElement('div');
+  nodeTip.id = 'node-tooltip';
+  nodeTip.style.cssText = 'position:fixed; z-index:2147483646; max-width:360px; padding:6px 8px;'
+    + ' font:11px/1.45 "SF Mono", Menlo, monospace; white-space:pre-wrap; border-radius:4px;'
+    + ' pointer-events:none; box-shadow:0 4px 14px rgba(0,0,0,.5); display:none;';
+  document.body.appendChild(nodeTip);
+  return nodeTip;
+}
+function showNodeTooltip(text, isError, clientX, clientY) {
+  const t = ensureNodeTip();
+  t.textContent = text;
+  t.style.background = isError ? '#2a1210' : '#2a2410';
+  t.style.color = isError ? '#ffb3ab' : '#ffdf9e';
+  t.style.border = `1px solid ${isError ? '#d1493f' : '#e0a92b'}`;
+  t.style.display = 'block';
+  // place below-right of the cursor, flipping to stay on-screen
+  const pad = 14, r = t.getBoundingClientRect();
+  let x = clientX + pad, y = clientY + pad;
+  if (x + r.width > window.innerWidth - 6) x = clientX - r.width - pad;
+  if (y + r.height > window.innerHeight - 6) y = clientY - r.height - pad;
+  t.style.left = Math.max(6, x) + 'px';
+  t.style.top = Math.max(6, y) + 'px';
+}
+function hideNodeTooltip() { if (nodeTip) nodeTip.style.display = 'none'; }
+function updateNodeHover(ev) {
+  if (drag || spaceDown || escPan) { hideNodeTooltip(); return; }   // only while actively panning/dragging
+  // Over the graph = over canvas-wrap OR the pan-overlay (which covers it while Esc held).
+  // In code mode the canvas is pointer-events:none, so hover is detected on window.
+  const el = document.elementFromPoint(ev.clientX, ev.clientY);
+  if (!el || !(el.closest('#canvas-wrap') || el.id === 'pan-overlay')) { hideNodeTooltip(); return; }
+  const rect = canvas.getBoundingClientRect();
+  const n = hitNode(toWorldX(ev.clientX - rect.left), toWorldY(ev.clientY - rect.top));
+  const text = n && [n.errText, n.warnText].filter(Boolean).map((s) => s.trim()).join('\n\n');
+  if (text) showNodeTooltip(text, !!(n && n.errText), ev.clientX, ev.clientY);
+  else hideNodeTooltip();
+}
 
 window.addEventListener('keydown', (e) => {
   if (dslOpen) return;   // code mode: node-editor shortcuts are disabled
@@ -754,6 +1332,68 @@ window.addEventListener('mousemove', (e) => {
   draw();
 });
 window.addEventListener('mouseup', () => { if (escPan) { escPan = null; panOverlay.classList.remove('grabbing'); } });
+
+// ---- Engine log panel: drag the top edge to resize, ⌘J to show/hide ----
+(function setupConsole() {
+  const root = document.documentElement;
+  const handle = document.getElementById('console-resize');
+  const MIN = 28, MAX = () => Math.round(window.innerHeight * 0.8);
+  let lastH = 150, resize = null;
+
+  const setH = (px) => {
+    const h = Math.max(MIN, Math.min(MAX(), Math.round(px)));
+    root.style.setProperty('--console-h', h + 'px');
+    lastH = h;
+    if (typeof resize === 'function') resize();   // keep the graph canvas sized
+  };
+  const hidden = () => document.body.classList.contains('console-hidden');
+  const toggleConsole = () => {
+    document.body.classList.toggle('console-hidden');
+    if (!hidden()) setH(lastH);
+    if (typeof resize === 'function') resize();
+  };
+
+  handle.addEventListener('mousedown', (e) => {
+    if (hidden()) return;
+    resize = true; e.preventDefault();
+    document.body.style.cursor = 'ns-resize';
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!resize) return;
+    setH(window.innerHeight - e.clientY);   // height = distance from cursor to viewport bottom
+  });
+  window.addEventListener('mouseup', () => { if (resize) { resize = null; document.body.style.cursor = ''; } });
+
+  // ⌘J / Ctrl+J — works everywhere, including code mode and while typing.
+  window.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') { e.preventDefault(); toggleConsole(); }
+  }, true);
+})();
+
+// ---- Floating live-preview panel: drag by header, ✕ stops the stream ----
+(function setupPreviewFloat() {
+  const head = document.getElementById('preview-head');
+  const closeBtn = document.getElementById('preview-close');
+  let drag = null;
+  head.addEventListener('mousedown', (e) => {
+    if (e.target === closeBtn) return;
+    const r = previewFloat.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    // Switch from right/bottom anchoring to explicit left/top for dragging.
+    previewFloat.style.right = 'auto'; previewFloat.style.bottom = 'auto';
+    previewFloat.style.left = r.left + 'px'; previewFloat.style.top = r.top + 'px';
+    e.preventDefault();
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    const w = previewFloat.offsetWidth, h = previewFloat.offsetHeight;
+    const x = Math.max(4, Math.min(window.innerWidth - w - 4, e.clientX - drag.dx));
+    const y = Math.max(4, Math.min(window.innerHeight - h - 4, e.clientY - drag.dy));
+    previewFloat.style.left = x + 'px'; previewFloat.style.top = y + 'px';
+  });
+  window.addEventListener('mouseup', () => { drag = null; });
+  closeBtn.addEventListener('click', () => rtcStop('closed by user'));
+})();
 // Two-finger scroll (or wheel) zooms toward the cursor; click-drag pans.
 panOverlay.addEventListener('wheel', (e) => {
   e.preventDefault();
@@ -870,12 +1510,17 @@ function hydrate(snap, opts = {}) {
   const prevView = { ...view };
   const prevSel = new Set(selected);
   nodes.clear(); edges = []; selected.clear();
+  // Defensive: never surface the editor's own WebRTC helper ops as graph nodes
+  // (they're also filtered TD-side; this covers an older handler).
+  snap = { ...snap, ops: snap.ops.filter((o) => !o.id.startsWith('tdide_')) };
   for (const o of snap.ops) {
     const inlets = Math.max(MULTI_IN[o.type] || 1, ...(o.inputs || []).map((i) => i.inlet + 1), 1);
     mCreate({ id: o.id, type: o.type, family: o.family, x: o.x, y: o.y,
-      inlets, error: o.error, warning: o.warning }, false);
+      inlets, error: o.error, warning: o.warning, errText: o.errorText, warnText: o.warningText }, false);
   }
   for (const o of snap.ops) for (const inp of (o.inputs || [])) mConnect({ from: inp.from, to: o.id, inlet: inp.inlet }, false);
+  paramRefs = (snap.refs || []).filter((r) => nodes.has(r.from) && nodes.has(r.to));
+  if (dslEditor && window.monaco) updateDslMarkers();   // refresh TD-error squiggles in the editor
   bumpNextId();
   undoStack.length = 0; redoStack.length = 0;
   if (opts.preserveSelection) prevSel.forEach((id) => { if (nodes.has(id)) selected.add(id); });
@@ -913,12 +1558,13 @@ function loadGraph(obj) {
   nodes.clear(); edges = []; selected.clear(); undoStack.length = 0; redoStack.length = 0;
   (obj.nodes || []).forEach((n) => mCreate(n, false));
   (obj.edges || []).forEach((e) => mConnect(e, false));
+  paramRefs = computeLocalRefs();
   bumpNextId(); refreshInspector(); fitView();
   log(`loaded ${(obj.nodes || []).length} nodes`);
   if (wsConnected) pushGraphToEngine();
 }
 function newGraph() {
-  nodes.clear(); edges = []; selected.clear(); undoStack.length = 0; redoStack.length = 0; nextId = 1;
+  nodes.clear(); edges = []; paramRefs = []; selected.clear(); undoStack.length = 0; redoStack.length = 0; nextId = 1;
   refreshInspector(); draw(); log('new graph');
 }
 document.getElementById('fileInput').addEventListener('change', (e) => {
@@ -977,6 +1623,21 @@ async function connectEngine() {
 }
 async function disconnectEngine() { await window.td.disconnect(); log('disconnected'); }
 
+// Ship the current webserver_callbacks.py into TD and restart its server. TD
+// drops the socket on restart; the bridge auto-reconnects and re-hydrates.
+async function pushCallbacks() {
+  if (!wsConnected) { log('not connected to TD', true); return; }
+  log('pushing callbacks to TD…');
+  const res = await window.td.reloadCallbacks();
+  if (res && res.ok) {
+    log(`callbacks pushed (${res.bytes || '?'} bytes → ${res.callbacksDAT || 'TD'}); restarting server, reconnecting…`);
+  } else {
+    const err = (res && res.error) || 'unknown error';
+    log(`push callbacks failed: ${err}`, true);
+    if (/unknown op/.test(err)) log('TD is running an older handler — paste webserver_callbacks.py once, then this button works.', true);
+  }
+}
+
 // The status badge opens a small engine menu: Reload / Settings / Disconnect.
 const statusMenu = document.getElementById('statusMenu');
 function closeStatusMenu() { statusMenu.classList.add('hidden'); }
@@ -992,6 +1653,7 @@ statusMenu.addEventListener('click', (e) => {
   closeStatusMenu();
   const act = b.dataset.act;
   if (act === 'reload') refreshFromTD();
+  else if (act === 'pushcb') pushCallbacks();
   else if (act === 'settings') openSettings();
   else if (act === 'toggle') (wsConnected ? disconnectEngine() : connectEngine());
 });
@@ -1006,15 +1668,22 @@ window.td.onStatus((s) => {
   latencyEl.textContent = (wsConnected && s.latencyMs != null) ? `${s.latencyMs}ms` : '';
   statusEl.title = wsConnected ? 'Click to disconnect the engine' : 'Click to connect the engine';
   if (wsConnected && !was) onConnected();
+  if (!wsConnected && was) { rtcStop('engine disconnected'); atlasStop('engine disconnected'); rtc.disabled = false; }  // drop streams; re-arm
 });
 
+let didInitialPull = false;   // Pull TD → editor once on load, so it starts in sync
 async function onConnected() {
   network = cfg.target; renderBreadcrumb();
   const cat = await cmd({ op: 'listOpTypes' });
   if (cat && cat.ok && cat.catalog) buildPalette(cat.catalog);
   const snap = await cmd({ op: 'snapshot' });
-  if (snap && snap.ok && snap.ops && snap.ops.length) hydrate(snap);
-  else { log('TD network empty — pushing local graph'); pushGraphToEngine(); }
+  if (snap && snap.ok && snap.ops && snap.ops.length) {
+    hydrate(snap);
+    // On the first connect of the session, mirror TD into the DSL editor so the
+    // code always starts in sync with the live network (not the placeholder).
+    // Gated to the initial load so a later reconnect never clobbers edits.
+    if (!didInitialPull) { didInitialPull = true; try { await dslPull(); } catch (e) { log('initial pull failed: ' + e.message, true); } }
+  } else { log('TD network empty — pushing local graph'); pushGraphToEngine(); }
 }
 
 window.td.onEvent((evt) => {
@@ -1025,6 +1694,15 @@ window.td.onEvent((evt) => {
     case 'cook':    break;
     case 'latency': latencyEl.textContent = `${evt.ms}ms`; break;
     case 'external-change': scheduleAutoRefresh(); break;
+    case 'rtc':
+      if (evt.id === ATLAS_ID) {
+        if (evt.sub === 'offer') atlasOnOffer(evt.sdp);
+        else if (evt.sub === 'ice') atlasOnIce(evt.candidate);
+        else if (evt.sub === 'error') atlasStop(evt.message || 'TD signaling error');
+      } else if (evt.sub === 'offer') rtcOnOffer(evt.id, evt.sdp);
+      else if (evt.sub === 'ice') rtcOnIce(evt.id, evt.candidate);
+      else if (evt.sub === 'error') rtcStop(evt.message || 'TD signaling error');
+      break;
     default:        if (evt.message) log(evt.message);
   }
 });
@@ -1033,23 +1711,69 @@ window.td.onEvent((evt) => {
 //  Live TOP thumbnails (push-dirty when available, else poll all)
 // ===========================================================================
 // Live thumbnails stream automatically whenever the engine is connected.
-let liveOn = false, liveTimer = null;
+let liveOn = false, liveTimer = null, chopTimer = null;
 const THUMB_MS = 400;
+const CHOP_MS = 100;   // CHOP waveforms poll faster for smooth motion
 function setLive(on) {
   liveOn = on;
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
-  if (on) { tickThumbs(); liveTimer = setInterval(tickThumbs, THUMB_MS); }
+  if (chopTimer) { clearInterval(chopTimer); chopTimer = null; }
+  if (on) {
+    tickThumbs(); liveTimer = setInterval(tickThumbs, THUMB_MS);
+    tickChops(); chopTimer = setInterval(tickChops, CHOP_MS);
+  }
 }
 async function tickThumbs() {
   if (!wsConnected) return;
+  atlasMaintain();                 // keep the all-nodes atlas in sync with the graph
+  if (atlas.live) return;          // atlas provides every node's preview → skip JPEG
   const dirtyRes = await cmd({ op: 'pollDirty' });
   let ids;
   if (dirtyRes && dirtyRes.ok && Array.isArray(dirtyRes.dirty)) ids = dirtyRes.dirty;   // push mode
   else ids = [...nodes.values()].filter(previewable).map((n) => n.id);     // poll all previewable
-  // always keep the viewer's node fresh
-  if (viewerNodeId && !ids.includes(viewerNodeId)) ids = [...ids, viewerNodeId];
+  // keep the viewer's node fresh — unless it's already live over WebRTC
+  const liveViewer = rtc.pc && rtc.id === viewerNodeId && rtc.haveRemote;
+  if (viewerNodeId && !liveViewer && !ids.includes(viewerNodeId)) ids = [...ids, viewerNodeId];
   for (const id of ids) fetchThumb(id);
 }
+const CHOP_HIST = 120;   // rolling-history length for value CHOPs
+
+// Fold one chopData response into a node's plotting model, TouchDesigner-style:
+//  - time-sliced CHOP (LFO, audio, noise-in-time): the buffer is just this
+//    frame's slice, so roll the current value(s) into a scope → value moving.
+//  - non-time-sliced CHOP: the buffer IS a waveform → plot it across its length.
+function ingestChop(n, res) {
+  const rolling = !!res.timeSlice;
+  if (!n.chop || n.chop.rolling !== rolling || n.chop.channels.length !== res.channels.length) {
+    n.chop = { rolling, channels: res.channels.map((c) => ({ name: c.name, hist: [] })) };
+  }
+  res.channels.forEach((c, i) => {
+    const ch = n.chop.channels[i]; if (!ch) return;
+    if (rolling) {
+      ch.hist.push(c.vals[c.vals.length - 1]);            // current value → scope
+      if (ch.hist.length > CHOP_HIST) ch.hist.shift();
+    } else {
+      ch.hist = c.vals.slice();                           // buffer → waveform
+    }
+  });
+}
+
+// One batched poll of every CHOP node's channel data → live waveforms.
+let chopInFlight = false;
+async function tickChops() {
+  if (!wsConnected || chopInFlight) return;
+  const ids = [...nodes.values()].filter(isChop).map((n) => n.id);
+  if (!ids.length) return;
+  chopInFlight = true;
+  try {
+    const res = await cmd({ op: 'chopData', ids });
+    if (!res || res.ok === false || !res.data) return;
+    let any = false;
+    for (const id of ids) { const n = nodes.get(id); if (n && res.data[id]) { ingestChop(n, res.data[id]); any = true; } }
+    if (any) draw();
+  } finally { chopInFlight = false; }
+}
+
 function fetchThumb(id) {
   const n = nodes.get(id); if (!n || !previewable(n) || n._thumbPending) return;
   n._thumbPending = true;
@@ -1092,33 +1816,69 @@ function scheduleAutoRefresh() {
 async function applyDSLGraph(graph, opts = {}) {
   if (!graph) return;
   if (!wsConnected) { applyDSLLocal(graph); return; }
-  const snap = await cmd({ op: 'snapshot' });
-  const existing = new Map((((snap && snap.ops) || [])).map((o) => [o.id, o]));
-  const wanted = new Set(graph.nodes.map((n) => n.id));
+  const top = graph.network || network;
+  const netOf = (n) => n.network || top;
+  // Snapshot every network the DSL touches (COMP sub-networks included), so the
+  // create/move/prune diff is scoped per network. Parent COMPs are created
+  // before their children (graph order), so their sub-networks exist by then.
+  const nets = [...new Set(graph.nodes.map(netOf))];
+  const existing = {};
+  for (const net of nets) {
+    const snap = await cmd({ op: 'snapshot', network: net });
+    existing[net] = new Set((((snap && snap.ops) || [])).map((o) => o.id));
+  }
+  const wanted = {};
+  for (const n of graph.nodes) (wanted[netOf(n)] = wanted[netOf(n)] || new Set()).add(n.id);
   for (const n of graph.nodes) {
-    if (existing.has(n.id)) await cmd({ op: 'moveOp', id: n.id, x: n.x, y: n.y });
-    else await cmd({ op: 'createOp', type: n.type, id: n.id, x: n.x, y: n.y });
+    const net = netOf(n);
+    if (existing[net] && existing[net].has(n.id)) await cmd({ op: 'moveOp', id: n.id, x: n.x, y: n.y, network: net });
+    else await cmd({ op: 'createOp', type: n.type, id: n.id, x: n.x, y: n.y, network: net });
     for (const [par, val] of Object.entries(n.pars || {})) {
-      if (val && val.__expr !== undefined) await cmd({ op: 'setPar', id: n.id, par, value: val.__expr, mode: 'expr' });
-      else await cmd({ op: 'setPar', id: n.id, par, value: val });
+      if (val && val.__expr !== undefined) await cmd({ op: 'setPar', id: n.id, par, value: val.__expr, mode: 'expr', network: net });
+      else await cmd({ op: 'setPar', id: n.id, par, value: val, network: net });
     }
   }
-  for (const e of graph.edges) await cmd({ op: 'connect', from: e.from, to: e.to, inlet: e.inlet });
-  if (opts.prune) for (const id of existing.keys()) if (!wanted.has(id)) await cmd({ op: 'deleteOp', id });
+  for (const e of graph.edges) await cmd({ op: 'connect', from: e.from, to: e.to, inlet: e.inlet, network: e.network || top });
+  if (opts.prune) for (const net of nets) for (const id of existing[net]) if (!wanted[net] || !wanted[net].has(id)) await cmd({ op: 'deleteOp', id, network: net });
   await refreshFromTD({ preserveView: true, quiet: true });
-  log(`applied DSL → TD: ${graph.nodes.length} ops, ${graph.edges.length} wires${opts.prune ? ' (pruned)' : ''}`);
+  const comps = new Set(nets).size - 1;
+  log(`applied DSL → TD: ${graph.nodes.length} ops, ${graph.edges.length} wires${comps > 0 ? `, ${comps} sub-network(s)` : ''}${opts.prune ? ' (pruned)' : ''}`);
 }
 
 function applyDSLLocal(graph) {
   nodes.clear(); edges = []; selected.clear(); undoStack.length = 0; redoStack.length = 0;
-  for (const n of graph.nodes) {
+  const top = graph.network || network;
+  // Offline the canvas shows one network — the top level. Nested COMP contents
+  // appear when connected (enter the COMP) or via Pull.
+  const topNodes = graph.nodes.filter((n) => (n.network || top) === top);
+  const topIds = new Set(topNodes.map((n) => n.id));
+  for (const n of topNodes) {
     const pars = {};
     for (const [k, v] of Object.entries(n.pars || {})) pars[k] = (v && v.__expr !== undefined) ? ('=' + v.__expr) : v;
     mCreate({ id: n.id, type: n.type, family: n.family, x: n.x, y: n.y, inlets: n.inlets, pars }, false);
   }
-  for (const e of graph.edges) mConnect(e, false);
+  for (const e of graph.edges) if ((e.network || top) === top && topIds.has(e.from) && topIds.has(e.to)) mConnect(e, false);
+  paramRefs = computeLocalRefs();
   bumpNextId(); refreshInspector(); fitView();
   log(`applied DSL locally: ${graph.nodes.length} ops (offline — connect to push to TD)`);
+}
+
+// Offline reference links: scan local param values for op('X') expressions
+// (TD computes the same list into snapshot.refs when connected).
+function computeLocalRefs() {
+  const out = [], seen = new Set(), re = /op\((['"])(.+?)\1\)/g;
+  for (const n of nodes.values()) {
+    for (const v of Object.values(n.pars || {})) {
+      if (typeof v !== 'string') continue;
+      let m; re.lastIndex = 0;
+      while ((m = re.exec(v))) {
+        const src = m[2].split('/').pop();
+        const key = src + '>' + n.id;
+        if (nodes.has(src) && src !== n.id && !seen.has(key)) { seen.add(key); out.push({ from: src, to: n.id }); }
+      }
+    }
+  }
+  return out;
 }
 
 function localPars(pars) {
@@ -1250,6 +2010,49 @@ function allDSLTypes() {
   return [...new Set(Object.values(cat).flat())];
 }
 
+// ---- DSL parameter autocomplete -------------------------------------------
+// Per-type parameter lists, fetched once from TD (which introspects a temp op)
+// and cached. DSL tuplet aliases (color→rgb, t→translate, …) are added so the
+// sugar names complete too.
+const typeParCache = {};   // type -> [{name, detail, doc, label}] | null
+const TUPLET_ALIAS = { color: ['rgb'], t: ['translate'], r: ['rotate'], s: ['scale'], resolution: ['res'], resolutionw: ['res', 'resolution'] };
+async function fetchTypePars(type) {
+  if (typeParCache[type]) return typeParCache[type];
+  if (!wsConnected) return null;
+  const res = await cmd({ op: 'describeType', type });
+  if (!res || res.ok === false || !Array.isArray(res.pages)) return null;   // don't cache failures
+  const items = [], seen = new Set();
+  const add = (name, detail, doc, label) => { if (name && !seen.has(name)) { seen.add(name); items.push({ name, detail, doc, label }); } };
+  for (const pg of res.pages) for (const p of (pg.pars || [])) {
+    const doc = (p.menu && p.menu.length) ? ('options: ' + p.menu.join(', ')) : (p.label || '');
+    add(p.name, `${pg.name}${p.type ? ' · ' + p.type : ''}`, doc, p.label);
+    (TUPLET_ALIAS[p.name] || []).forEach((al) => add(al, `${pg.name} · alias of ${p.name}`, doc, p.label));
+    if (Array.isArray(p.members) && p.members.length > 1)
+      for (const m of p.members) add(typeof m === 'string' ? m : m.name, `${pg.name} · ${p.name} member`, '', '');
+  }
+  typeParCache[type] = items;
+  return items;
+}
+
+// What is the cursor sitting in: an op's params object, a value slot, or free
+// (statement) position? Returns { kind:'params'|'value'|'top', type }.
+function dslCompletionContext(text, offset) {
+  let d = 0, braceIdx = -1;
+  for (let i = offset - 1; i >= 0; i--) { const c = text[i]; if (c === '}') d++; else if (c === '{') { if (d === 0) { braceIdx = i; break; } d--; } }
+  if (braceIdx < 0) return { kind: 'top', type: null };
+  // owner type = identifier before the '(' that encloses this '{'
+  let pd = 0, parenIdx = -1;
+  for (let i = braceIdx - 1; i >= 0; i--) { const c = text[i]; if (c === ')') pd++; else if (c === '(') { if (pd === 0) { parenIdx = i; break; } pd--; } }
+  let type = null;
+  if (parenIdx >= 0) { let j = parenIdx - 1; while (j >= 0 && /\s/.test(text[j])) j--; let e = j + 1; while (j >= 0 && /[\w$]/.test(text[j])) j--; type = text.slice(j + 1, e) || null; }
+  // inside an array/paren within the braces → value position; after ':' → value
+  let inBracket = 0;
+  for (let i = braceIdx + 1; i < offset; i++) { const c = text[i]; if (c === '[' || c === '(') inBracket++; else if (c === ']' || c === ')') inBracket--; }
+  let j = offset - 1; while (j > braceIdx && /\s/.test(text[j])) j--;
+  const valueCtx = inBracket > 0 || text[j] === ':';
+  return { kind: valueCtx ? 'value' : 'params', type };
+}
+
 function registerDSLLanguage(monaco) {
   if (monaco.languages.getLanguages().some((l) => l.id === 'tddsl')) return;
   monaco.languages.register({ id: 'tddsl' });
@@ -1289,14 +2092,35 @@ function registerDSLLanguage(monaco) {
     'focusBorder': '#00000000', 'editorWidget.border': '#00000000', 'contrastBorder': '#00000000',
   } });
   monaco.languages.registerCompletionItemProvider('tddsl', {
-    provideCompletionItems() {
+    triggerCharacters: ['{', ',', ' ', '.', '[', ':'],
+    async provideCompletionItems(model, position) {
       const K = monaco.languages.CompletionItemKind;
       const rule = monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet;
+      const text = model.getValue();
+      const ctx = dslCompletionContext(text, model.getOffsetAt(position));
       const suggestions = [];
-      for (const t of allDSLTypes())
-        suggestions.push({ label: t, kind: K.Function, insertText: `${t}({ $1 })`, insertTextRules: rule, detail: window.TDDSL.familyOf(t) });
-      ['at', 'set'].forEach((m) => suggestions.push({ label: m, kind: K.Method, insertText: m }));
-      suggestions.push({ label: 'expr', kind: K.Keyword, insertText: 'expr' });
+      const vars = () => Object.keys(buildDSLVarMap(text));
+
+      if (ctx.kind === 'params') {
+        const pars = ctx.type ? await fetchTypePars(ctx.type) : null;
+        if (pars) for (const p of pars)
+          suggestions.push({ label: p.name, kind: K.Property, insertText: `${p.name}: `,
+            detail: p.detail, documentation: p.doc, sortText: '0' + p.name });
+        else if (ctx.type && !wsConnected)
+          suggestions.push({ label: '(connect to TD for parameters)', kind: K.Text, insertText: '' });
+      }
+      if (ctx.kind === 'value' || ctx.kind === 'params') {
+        // op refs (for CHOP→param expressions like ramp[0]) and expr()
+        for (const v of vars()) suggestions.push({ label: v, kind: K.Variable, insertText: v, sortText: '1' + v });
+        suggestions.push({ label: 'expr', kind: K.Keyword, insertText: 'expr($1)', insertTextRules: rule, sortText: '2expr' });
+      }
+      if (ctx.kind === 'top') {
+        for (const t of allDSLTypes())
+          suggestions.push({ label: t, kind: K.Function, insertText: `${t}({ $1 })`, insertTextRules: rule, detail: window.TDDSL.familyOf(t) });
+        for (const v of vars()) suggestions.push({ label: v, kind: K.Variable, insertText: v, sortText: '1' + v });
+        ['at', 'set'].forEach((m) => suggestions.push({ label: m, kind: K.Method, insertText: m }));
+        suggestions.push({ label: 'expr', kind: K.Keyword, insertText: 'expr' });
+      }
       return { suggestions };
     },
   });
@@ -1338,33 +2162,42 @@ async function openDSLEditor() {
   requestAnimationFrame(() => dslEditor.layout());
 }
 
-// The number token covering a 1-based column in a line, or null.
-function numberAt(lineText, column) {
-  const re = /-?\d+(?:\.\d+)?/g; let m;
+// The number / boolean token covering a 1-based column in a line, or null.
+function tokenAt(lineText, column, re) {
+  let m; re.lastIndex = 0;
   while ((m = re.exec(lineText))) {
     const s = m.index, e = m.index + m[0].length;
     if (column - 1 >= s && column - 1 <= e) return { start: s + 1, end: e + 1, text: m[0] };
   }
   return null;
 }
-// Drag horizontally on any number to scrub it (Strudel-style), live-applying to
-// TD. A plain click still places the cursor; selection elsewhere is unaffected.
+// Drag horizontally on a number to scrub it, or on true/false to toggle it
+// (Strudel-style), live-applying to TD. A plain click still places the cursor.
 let scrubApplyTimer = null;
 function scheduleScrubApply() { clearTimeout(scrubApplyTimer); scrubApplyTimer = setTimeout(() => dslApply(false), 120); }
 function setupInlineScrub(monaco, editor) {
   const dom = editor.getDomNode(); if (!dom) return;
   let cand = null, scrubbing = false;
+  const replace = (c, str) => {
+    editor.executeEdits('scrub', [{ range: new monaco.Range(c.line, c.start, c.line, c.end), text: str, forceMoveMarkers: true }]);
+    c.end = c.start + str.length;
+  };
   dom.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
     const t = editor.getTargetAtClientPoint(e.clientX, e.clientY);
     if (!t || !t.position) return;
-    const model = editor.getModel();
-    const num = numberAt(model.getLineContent(t.position.lineNumber), t.position.column);
-    if (!num) return;                 // not on a number → let Monaco handle it
+    const line = editor.getModel().getLineContent(t.position.lineNumber);
+    const num = tokenAt(line, t.position.column, /-?\d+(?:\.\d+)?/g);
+    const bool = num ? null : tokenAt(line, t.position.column, /\b(?:true|false)\b/g);
+    if (!num && !bool) return;        // not a number/boolean → let Monaco handle it
     e.preventDefault(); e.stopPropagation();
-    const decimals = (num.text.split('.')[1] || '').length;
-    cand = { line: t.position.lineNumber, start: num.start, end: num.end, downX: e.clientX,
-      value: parseFloat(num.text), step: decimals > 0 ? Math.pow(10, -decimals) : 1, decimals, pos: t.position };
+    if (num) {
+      const decimals = (num.text.split('.')[1] || '').length;
+      cand = { kind: 'num', line: t.position.lineNumber, start: num.start, end: num.end, downX: e.clientX,
+        value: parseFloat(num.text), step: decimals > 0 ? Math.pow(10, -decimals) : 1, decimals, pos: t.position };
+    } else {
+      cand = { kind: 'bool', line: t.position.lineNumber, start: bool.start, end: bool.end, downX: e.clientX, pos: t.position };
+    }
     scrubbing = false;
   }, true);
   window.addEventListener('mousemove', (e) => {
@@ -1372,12 +2205,16 @@ function setupInlineScrub(monaco, editor) {
     const dx = e.clientX - cand.downX;
     if (!scrubbing && Math.abs(dx) < 3) return;
     scrubbing = true; document.body.style.cursor = 'ew-resize';
-    const per = e.shiftKey ? 12 : 3;   // pixels per step (shift = fine)
-    const v = cand.value + (dx / per) * cand.step;
-    const str = cand.decimals > 0 ? v.toFixed(cand.decimals) : String(Math.round(v));
-    editor.executeEdits('scrub', [{ range: new monaco.Range(cand.line, cand.start, cand.line, cand.end), text: str, forceMoveMarkers: true }]);
-    cand.end = cand.start + str.length;
-    scheduleScrubApply();
+    if (cand.kind === 'bool') {
+      const str = dx > 0 ? 'true' : 'false';   // slide right = true, left = false
+      const cur = editor.getModel().getValueInRange(new monaco.Range(cand.line, cand.start, cand.line, cand.end));
+      if (cur !== str) { replace(cand, str); scheduleScrubApply(); }
+    } else {
+      const per = e.shiftKey ? 12 : 3;   // pixels per step (shift = fine)
+      const v = cand.value + (dx / per) * cand.step;
+      replace(cand, cand.decimals > 0 ? v.toFixed(cand.decimals) : String(Math.round(v)));
+      scheduleScrubApply();
+    }
     e.preventDefault();
   });
   window.addEventListener('mouseup', () => {
@@ -1449,6 +2286,36 @@ async function rebuildDSLSites() {
   const res = await window.dsl.eval(text, catalog);
   const ids = (res && res.ok) ? res.graph.nodes.map((n) => n.id) : [];
   dslSiteMap = sites.map((s, i) => ({ start: s.start, end: s.end, id: ids[i] })).filter((s) => s.id);
+  updateDslMarkers(res);
+}
+
+// Render errors in the editor as native Monaco markers (squiggle + hover):
+//  - a DSL typo / eval failure (e.g. `constnatTOP(...)` → "constnatTOP is not
+//    defined"), located at the offending token; and
+//  - each operator's live TD error/warning, mapped onto the op's source site.
+function updateDslMarkers(res) {
+  if (!dslEditor || !window.monaco) return;
+  const monaco = window.monaco, model = dslEditor.getModel();
+  if (!model) return;
+  const text = model.getValue(), markers = [];
+  const rangeAt = (start, end) => {
+    const a = model.getPositionAt(start), b = model.getPositionAt(end);
+    return { startLineNumber: a.lineNumber, startColumn: a.column, endLineNumber: b.lineNumber, endColumn: b.column };
+  };
+  if (res && res.ok === false && res.error) {   // typo / syntax / undefined name
+    const und = /(\w[\w$]*) is not defined/.exec(res.error);
+    let range = null;
+    if (und) { const idx = text.indexOf(und[1]); if (idx >= 0) range = rangeAt(idx, idx + und[1].length); }
+    if (!range) range = rangeAt(0, Math.min(text.length, 1));
+    markers.push({ severity: monaco.MarkerSeverity.Error, message: res.error, ...range });
+  }
+  for (const s of dslSiteMap) {   // live TD op errors on their sites
+    const n = nodes.get(s.id);
+    if (!n || !(n.errText || n.warnText)) continue;
+    markers.push({ severity: n.errText ? monaco.MarkerSeverity.Error : monaco.MarkerSeverity.Warning,
+      message: (n.errText || n.warnText).trim(), ...rangeAt(s.start, s.end) });
+  }
+  monaco.editor.setModelMarkers(model, 'tddsl', markers);
 }
 function siteIdAtOffset(off) {
   for (const s of dslSiteMap) if (off >= s.start && off <= s.end) return s.id;

@@ -162,6 +162,19 @@ ipcMain.handle('td:getState', async () => {
   return bridge.getState();
 });
 
+// Push the current webserver_callbacks.py into TD and restart the server, so the
+// editor never needs a manual re-paste. Reads the file fresh from disk each time.
+ipcMain.handle('td:reloadCallbacks', async () => {
+  try {
+    const p = path.join(PROJECT_ROOT, 'touchdesigner', 'webserver_callbacks.py');
+    const code = fs.readFileSync(p, 'utf8');
+    const res = await bridge.send({ op: 'reloadCallbacks', code });
+    return { ...res, path: p, bytes: code.length };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
 // ---- Embedded Claude Code terminal (node-pty) ----
 let term = null;
 

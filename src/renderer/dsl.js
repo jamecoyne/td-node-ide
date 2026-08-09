@@ -59,6 +59,39 @@
 
   function expr(code) { return { __expr: String(code) }; }
 
+  // A live reference to one channel of a CHOP (or any op), produced by indexing
+  // an op in the DSL — `ramp[0]` or `ramp.chan('tx')`. It carries the target op
+  // so its final (post-rename) name resolves at the end of evaluate().
+  function chanRef(target, key) { return { __chanRef: target, __key: key }; }
+  function refToExpr(ref) {
+    const id = ref.__chanRef.id;
+    const k = ref.__key;
+    const idx = typeof k === 'number' ? `[${k}]` : `[${JSON.stringify(k)}]`;
+    return { __expr: `op(${JSON.stringify(id)})${idx}` };
+  }
+  // A parameter value → its concrete form. Channel refs (`ramp[0]`) and inline/
+  // bare ops (`lfoCHOP({...})`, `ramp`) become live expressions; an inline op
+  // used as a value defaults to its first channel, op('name')[0].
+  function valToExpr(v) {
+    if (v && v.__chanRef) return refToExpr(v);
+    if (v && v.__tdOp) return { __expr: `op(${JSON.stringify(v.id)})[0]` };
+    return v;
+  }
+  // Replace any refs/ops left in a pars object with concrete expressions (done
+  // after all renames so the op names are final).
+  function resolveChanRefs(pars) {
+    for (const k in pars) {
+      const v = pars[k];
+      pars[k] = Array.isArray(v) ? v.map(valToExpr) : valToExpr(v);
+    }
+  }
+  // op('name')[0] / op("name")['tx'] → { id, idx } so codegen can round-trip it
+  // back to the pretty `name[0]` form when `name` is a variable in the graph.
+  function matchChanRef(s) {
+    const m = /^op\((['"])([A-Za-z_$][\w$]*)\1\)(\[\d+\]|\[(['"]).*?\4\])$/.exec(String(s));
+    return m ? { id: m[2], idx: m[3] } : null;
+  }
+
   // Expand tuplet sugar and normalise param values.
   function expandPars(pars) {
     const out = {};
@@ -72,12 +105,16 @@
     return out;
   }
 
+  const joinNet = (base, id) => base.replace(/\/$/, '') + '/' + id;
+
   // ---- Builder: collects nodes/edges as the DSL runs ----------------------
-  function makeBuilder(catalog) {
+  function makeBuilder(catalog, topNet) {
     const nodes = new Map();   // id -> node
-    const edges = [];          // { from, to, inlet }
+    const edges = [];          // { from, to, inlet, network }
     const counters = {};
     let placed = false;
+    const netStack = [topNet || '/project1'];   // current network while building
+    const curNet = () => netStack[netStack.length - 1];
 
     function uniqueName(type) {
       const base = labelOf(type);
@@ -89,9 +126,11 @@
 
     class Op {
       constructor(type, name, pars) {
+        this.__tdOp = true;        // marker so module-scope helpers recognise an op value
         this.type = type;
         this.family = familyOf(type);
         this.id = name || uniqueName(type);
+        this.network = curNet();   // the network this op lives in
         this._explicit = !!name;   // a string name was given
         this._named = false;       // result-named via __rename
         this.pars = expandPars(pars);
@@ -103,12 +142,27 @@
       at(x, y) { this.x = x; this.y = y; placed = true; return this; }
     }
 
+    // Wrap an Op so numeric indexing (`op[0]`) and `op.chan(x)` yield a live
+    // channel reference; every other access passes straight through, so methods,
+    // chaining and `instanceof Op` are unaffected.
+    function wrap(op) {
+      return new Proxy(op, {
+        get(target, key, recv) {
+          if (typeof key === 'string') {
+            if (/^\d+$/.test(key)) return chanRef(target, Number(key));
+            if (key === 'chan') return (k) => chanRef(target, k);
+          }
+          return Reflect.get(target, key, recv);
+        },
+      });
+    }
+
     function resolve(x) { return x instanceof Op ? x : nodes.get(x); }
     function addEdge(from, to, inlet) {
       const a = resolve(from), b = resolve(to);
       if (!a || !b) throw new Error(`connect: unknown operator (${from} -> ${to})`);
       if (!edges.some((e) => e.from === a.id && e.to === b.id && e.inlet === inlet))
-        edges.push({ from: a.id, to: b.id, inlet });
+        edges.push({ from: a.id, to: b.id, inlet, network: a.network });
     }
     // Rename an op (and fix edges) so the assigned variable name becomes the op
     // name. Skips ops that were explicitly named or already result-named.
@@ -119,14 +173,36 @@
       const old = op.id;
       nodes.delete(old); op.id = target; nodes.set(target, op); op._named = true;
       for (const e of edges) { if (e.from === old) e.from = target; if (e.to === old) e.to = target; }
+      // If a COMP is renamed, re-path its nested children (built before the rename).
+      if (op.family === 'COMP') {
+        const oldInner = joinNet(op.network, old), newInner = joinNet(op.network, target);
+        for (const child of nodes.values()) {
+          if (child.network === oldInner || child.network.startsWith(oldInner + '/'))
+            child.network = newInner + child.network.slice(oldInner.length);
+        }
+        for (const e of edges) if (e.network === oldInner || e.network.startsWith(oldInner + '/'))
+          e.network = newInner + e.network.slice(oldInner.length);
+      }
       return op;
     }
 
-    // op factory: TYPE('name', pars) for an explicit name, else TYPE(pars).
+    // op factory: TYPE('name', pars), TYPE(pars), and for COMPs TYPE(fn) /
+    // TYPE('name', fn) where fn builds the COMP's internal network.
     function factory(type) {
       return function (a, b) {
-        if (typeof a === 'string') return new Op(type, a, b);
-        return new Op(type, null, a);
+        let name = null, pars = null, fn = null;
+        for (const arg of [a, b]) {
+          if (typeof arg === 'function') fn = arg;
+          else if (typeof arg === 'string') name = arg;
+          else if (arg && typeof arg === 'object' && !Array.isArray(arg) && !(arg instanceof Op)) pars = arg;
+        }
+        const op = new Op(type, name, pars);
+        if (fn) {
+          if (op.family !== 'COMP') throw new Error(`${type} cannot take a function body (only COMPs define sub-networks)`);
+          netStack.push(joinNet(op.network, op.id));
+          try { fn(); } finally { netStack.pop(); }
+        }
+        return wrap(op);
       };
     }
     // [a, b].TYPE(pars) — create a TYPE fed by each array element (inlets 0..n).
@@ -151,7 +227,7 @@
         Op.prototype[t] = function (a, b) { const child = factory(t)(a, b); addEdge(this, child, 0); return child; };
       }
     }
-    api.op = (type, name, pars) => new Op(type, name, pars);
+    api.op = (type, name, pars) => wrap(new Op(type, name, pars));
 
     return { api, nodes, edges, opTypes, arrayInto, wasPlaced: () => placed };
   }
@@ -159,6 +235,21 @@
   function mergeCatalog(catalog) {
     const out = {};
     for (const fam of FAMILIES) out[fam] = [...new Set([...(BUILTIN_CATALOG[fam] || []), ...((catalog && catalog[fam]) || [])])];
+    return out;
+  }
+
+  // Any family-suffixed operator CALLED in the source becomes a known type, even
+  // if it's absent from the catalog (e.g. webrtcDAT, webserverDAT). This keeps the
+  // DSL in sync with every op in a pulled network — no hardcoded list to maintain.
+  const CALLED_OP_RE = new RegExp('([A-Za-z_$][\\w$]*(' + FAMILIES.join('|') + '))\\s*\\(', 'g');
+  function catalogWithSourceOps(catalog, source) {
+    const out = {};
+    for (const fam of FAMILIES) out[fam] = [...((catalog && catalog[fam]) || [])];
+    let m;
+    while ((m = CALLED_OP_RE.exec(source))) {
+      const name = m[1], fam = m[2];
+      if (!out[fam].includes(name)) out[fam].push(name);
+    }
     return out;
   }
 
@@ -192,22 +283,48 @@
   // name becomes the operator's name — whatever the RHS is (a factory call, a
   // chain, or an array-input like `[a, b].compositeTOP()`). The RHS is never
   // rewritten, so comments/parens are untouched.
+  // Net bracket depth change on a line (ignoring strings and comments).
+  function bracketDelta(s) {
+    let d = 0, i = 0;
+    while (i < s.length) {
+      const c = s[i];
+      if (c === '/' && s[i + 1] === '/') break;
+      if (c === "'" || c === '"' || c === '`') { const q = c; i++; while (i < s.length && s[i] !== q) { if (s[i] === '\\') i++; i++; } i++; continue; }
+      if (c === '(' || c === '[' || c === '{') d++;
+      else if (c === ')' || c === ']' || c === '}') d--;
+      i++;
+    }
+    return d;
+  }
   function injectNames(src) {
     const out = [];
+    let depth = 0;
+    const pending = [];   // renames deferred until a multi-line RHS (e.g. a COMP fn body) closes
     for (const line of src.split('\n')) {
+      const before = depth;
       const m = line.match(/^(\s*)(?:(const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?!=)/);
-      if (!m) { out.push(line); continue; }
-      const indent = m[1], name = m[3];
-      const declared = m[2] ? line : `${indent}var ${line.slice(indent.length)}`;
-      out.push(declared);
-      out.push(`${indent}__rename(${JSON.stringify(name)}, ${name});`);
+      if (m) {
+        out.push(m[2] ? line : `${m[1]}var ${line.slice(m[1].length)}`);
+        depth = before + bracketDelta(line);
+        if (depth <= before) out.push(`${m[1]}__rename(${JSON.stringify(m[3])}, ${m[3]});`);
+        else pending.push({ name: m[3], indent: m[1], level: before });
+      } else {
+        out.push(line);
+        depth = before + bracketDelta(line);
+      }
+      while (pending.length && depth <= pending[pending.length - 1].level) {
+        const p = pending.pop();
+        out.push(`${p.indent}__rename(${JSON.stringify(p.name)}, ${p.name});`);
+      }
     }
+    while (pending.length) { const p = pending.pop(); out.push(`${p.indent}__rename(${JSON.stringify(p.name)}, ${p.name});`); }
     return out.join('\n');
   }
 
   // ---- Evaluate DSL source -> graph ---------------------------------------
   function evaluate(source, opts = {}) {
-    const b = makeBuilder(opts.catalog);
+    const topNet = opts.network || '/project1';
+    const b = makeBuilder(catalogWithSourceOps(opts.catalog, source), topNet);
     const names = Object.keys(b.api);
     // Install `[a, b].TYPE()` array-input methods for the duration of the eval.
     const installed = [];
@@ -238,59 +355,111 @@
     } else {
       for (const n of opList) if (n.x == null) { n.x = 80; n.y = 80; }
     }
-    const nodes = opList.map((n) => ({ id: n.id, type: n.type, family: n.family, x: Math.round(n.x), y: Math.round(n.y), pars: n.pars, inlets: n.inlets }));
-    return { network: opts.network || '/project1', nodes, edges: b.edges };
+    for (const n of opList) resolveChanRefs(n.pars);   // op names are final now
+    const nodes = opList.map((n) => ({ id: n.id, type: n.type, family: n.family, x: Math.round(n.x), y: Math.round(n.y), pars: n.pars, inlets: n.inlets, network: n.network }));
+    return { network: topNet, nodes, edges: b.edges };
   }
 
   // ---- Codegen: graph -> DSL source ---------------------------------------
   const RESERVED = new Set(['const', 'let', 'var', 'function', 'return', 'if', 'else', 'for',
     'while', 'class', 'new', 'this', 'null', 'true', 'false', 'expr']);
 
+  // Emit chained expressions rather than a variable per op. An op keeps its own
+  // `name = …` variable ONLY when it has a custom name, is used in more than one
+  // place (fed to several ops or referenced by a parameter), or sits in a
+  // feedback loop; otherwise it's folded inline into the consumer's chain.
   function codegen(graph) {
-    const varName = {}, needsNameArg = {};
-    const used = new Set();
-    for (const n of graph.nodes) {
-      if (/^[A-Za-z_$][\w$]*$/.test(n.id) && !used.has(n.id) && !RESERVED.has(n.id)) {
-        varName[n.id] = n.id; needsNameArg[n.id] = false;   // name round-trips as the variable
-      } else {
-        let v = jsIdent(n.id); while (used.has(v) || RESERVED.has(v)) v += '_';
-        varName[n.id] = v; needsNameArg[n.id] = true;       // var != id → explicit name arg
-      }
-      used.add(varName[n.id]);
-    }
-    // inputs per node (sorted by inlet), and a topological order.
-    const inputs = {};
-    for (const n of graph.nodes) inputs[n.id] = [];
-    for (const e of graph.edges) if (inputs[e.to]) inputs[e.to].push(e);
-    for (const id in inputs) inputs[id].sort((a, b) => a.inlet - b.inlet);
-    const order = topoOrder(graph.nodes, graph.edges);
+    const nodes = graph.nodes, edges = graph.edges;
+    const byId = {};
+    nodes.forEach((n) => { byId[n.id] = n; });
 
-    const lines = [`// ${graph.network || '/project1'} — ${graph.nodes.length} operators`];
-    const deferred = [];
-    const emitted = new Set();
-    for (const id of order) {
-      const n = graph.nodes.find((x) => x.id === id);
-      const ins = inputs[id];
-      const ready = ins.every((e) => emitted.has(e.from));
-      const parStr = parsToObject(n.pars);
-      const args = [needsNameArg[id] ? `'${id}'` : '', parStr].filter(Boolean).join(', ');
-      let rhs;
-      if (ins.length && ready) {
-        const srcVars = ins.map((e) => varName[e.from]);
-        rhs = ins.length === 1
-          ? `${srcVars[0]}.${n.type}(${args})`
-          : `[${srcVars.join(', ')}].${n.type}(${args})`;
-      } else {
-        rhs = `${n.type}(${args})`;
-        ins.forEach((e) => deferred.push(e));   // cyclic edges can't be expressed functionally
+    const inputs = {};
+    nodes.forEach((n) => { inputs[n.id] = []; });
+    for (const e of edges) if (inputs[e.to]) inputs[e.to].push(e);
+    for (const id in inputs) inputs[id].sort((a, b) => a.inlet - b.inlet);
+
+    const edgeConsumers = {};                       // how many ops take this op as input
+    nodes.forEach((n) => { edgeConsumers[n.id] = 0; });
+    for (const e of edges) if (byId[e.from] && byId[e.to]) edgeConsumers[e.from]++;
+
+    const refCount = {}, paramRefsOf = {};          // op('X') references in parameters
+    nodes.forEach((n) => { refCount[n.id] = 0; });
+    const REF = /op\((['"])(.+?)\1\)/g;
+    for (const n of nodes) {
+      const refs = new Set();
+      for (const v of Object.values(n.pars || {})) {
+        if (v && v.__expr) { let m; REF.lastIndex = 0; while ((m = REF.exec(v.__expr))) { const id = m[2].split('/').pop(); if (byId[id] && id !== n.id) refs.add(id); } }
       }
-      lines.push(`${varName[id]} = ${rhs}.at(${Math.round(n.x)}, ${Math.round(n.y)})`);
-      emitted.add(id);
+      paramRefsOf[n.id] = [...refs];
+      for (const id of refs) refCount[id]++;
+    }
+
+    // feedback detection: an input from a node later in topo order is a back-edge
+    const topo = topoOrder(nodes, edges);
+    const topoIndex = {}; topo.forEach((id, i) => { topoIndex[id] = i; });
+    const inCycle = {};
+    for (const n of nodes) inCycle[n.id] = inputs[n.id].some((e) => topoIndex[e.from] > topoIndex[n.id]);
+
+    const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const isDefault = (n) => new RegExp('^' + esc(labelOf(n.type)) + '\\d+$').test(n.id);
+    const hasVar = {}, inlinable = {};
+    for (const n of nodes)
+      hasVar[n.id] = !isDefault(n) || (edgeConsumers[n.id] + refCount[n.id]) > 1 || refCount[n.id] >= 1 || inCycle[n.id];
+    for (const n of nodes)
+      inlinable[n.id] = !hasVar[n.id] && edgeConsumers[n.id] === 1 && !inCycle[n.id];
+
+    const idToVar = {}, needsNameArg = {}, used = new Set();
+    for (const n of nodes) {
+      if (!hasVar[n.id]) continue;
+      if (/^[A-Za-z_$][\w$]*$/.test(n.id) && !used.has(n.id) && !RESERVED.has(n.id)) { idToVar[n.id] = n.id; needsNameArg[n.id] = false; }
+      else { let v = jsIdent(n.id); while (used.has(v) || RESERVED.has(v)) v += '_'; idToVar[n.id] = v; needsNameArg[n.id] = true; }
+      used.add(idToVar[n.id]);
+    }
+
+    const deferred = [];
+    function buildExpr(n) {
+      const args = [needsNameArg[n.id] ? `'${n.id}'` : '', parsToObject(n.pars, idToVar)].filter(Boolean).join(', ');
+      const parts = [];
+      for (const e of inputs[n.id]) {
+        if (topoIndex[e.from] > topoIndex[n.id]) { deferred.push(e); continue; }   // back-edge → comment
+        const src = byId[e.from];
+        parts.push(inlinable[src.id] ? buildExpr(src) : idToVar[src.id]);
+      }
+      if (!parts.length) return `${n.type}(${args})`;
+      if (parts.length === 1) return `${parts[0]}.${n.type}(${args})`;
+      return `[${parts.join(', ')}].${n.type}(${args})`;
+    }
+
+    // Roots = ops not folded into someone else's chain. Order them so a root
+    // comes after every variable op its expression references.
+    const roots = nodes.filter((n) => !inlinable[n.id]);
+    function subtreeDeps(n, acc) {
+      for (const id of paramRefsOf[n.id]) if (hasVar[id]) acc.add(id);
+      for (const e of inputs[n.id]) {
+        if (topoIndex[e.from] > topoIndex[n.id]) continue;
+        const src = byId[e.from];
+        if (hasVar[src.id]) acc.add(src.id);
+        else if (inlinable[src.id]) subtreeDeps(src, acc);
+      }
+    }
+    const rootIds = roots.map((r) => r.id), rootSet = new Set(rootIds);
+    const indeg = {}, adj = {};
+    rootIds.forEach((id) => { indeg[id] = 0; adj[id] = []; });
+    for (const rid of rootIds) { const acc = new Set(); subtreeDeps(byId[rid], acc); for (const d of acc) if (rootSet.has(d)) { adj[d].push(rid); indeg[rid]++; } }
+    const q = rootIds.filter((id) => indeg[id] === 0);
+    const ordered = [];
+    while (q.length) { const id = q.shift(); ordered.push(id); for (const t of adj[id]) if (--indeg[t] === 0) q.push(t); }
+    for (const id of rootIds) if (!ordered.includes(id)) ordered.push(id);   // cyclic-dep fallback
+
+    const lines = [`// ${graph.network || '/project1'} — ${nodes.length} operators`];
+    for (const id of ordered) {
+      const expr = buildExpr(byId[id]);
+      lines.push(hasVar[id] ? `${idToVar[id]} = ${expr}` : expr);
     }
     if (deferred.length) {
       lines.push('');
       lines.push('// feedback edges below are not expressible in the functional syntax:');
-      for (const e of deferred) lines.push(`//   ${varName[e.from]} -> ${varName[e.to]} (inlet ${e.inlet})`);
+      for (const e of deferred) lines.push(`//   ${e.from} -> ${e.to} (inlet ${e.inlet})`);
     }
     return lines.join('\n') + '\n';
   }
@@ -308,14 +477,44 @@
     return order;
   }
 
-  function parsToObject(pars) {
+  // Preferred sugar keys for collapsing a tuplet's members back to an array, so
+  // Pull emits `color: [0, 0, 0]` rather than `colorr: 0, colorg: 0, colorb: 0`.
+  const PREFERRED_TUPLETS = [
+    ['color', ['colorr', 'colorg', 'colorb']],
+    ['t', ['tx', 'ty', 'tz']],
+    ['r', ['rx', 'ry', 'rz']],
+    ['s', ['sx', 'sy', 'sz']],
+    ['res', ['resolutionw', 'resolutionh']],
+  ];
+  function renderVal(v, idToVar) {
+    if (v && v.__expr) {
+      // Round-trip a plain channel reference back to the pretty `name[0]` form
+      // when its target is a variable in this graph; else keep expr(...).
+      const ref = idToVar && matchChanRef(v.__expr);
+      if (ref && idToVar[ref.id]) return `${idToVar[ref.id]}${ref.idx}`;
+      return `expr(${JSON.stringify(v.__expr)})`;
+    }
+    return JSON.stringify(v);
+  }
+  function parsToObject(pars, idToVar) {
     const keys = Object.keys(pars || {});
     if (!keys.length) return '';
-    const parts = keys.map((k) => {
-      const v = pars[k];
-      if (v && v.__expr) return `${jsKey(k)}: expr(${JSON.stringify(v.__expr)})`;
-      return `${jsKey(k)}: ${JSON.stringify(v)}`;
-    });
+    // Collapse any tuplet whose members are ALL present into its array sugar.
+    const complete = {}, memberOf = {};
+    for (const [name, members] of PREFERRED_TUPLETS) {
+      if (members.every((m) => m in pars)) { complete[name] = members; members.forEach((m) => { memberOf[m] = name; }); }
+    }
+    const emitted = new Set(), parts = [];
+    for (const k of keys) {
+      const tname = memberOf[k];
+      if (tname) {
+        if (emitted.has(tname)) continue;              // members render once, at the first
+        emitted.add(tname);
+        parts.push(`${tname}: [${complete[tname].map((m) => renderVal(pars[m], idToVar)).join(', ')}]`);
+      } else {
+        parts.push(`${jsKey(k)}: ${renderVal(pars[k], idToVar)}`);
+      }
+    }
     return `{ ${parts.join(', ')} }`;
   }
   const jsIdent = (s) => (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(s) ? s : '_' + String(s).replace(/[^A-Za-z0-9_$]/g, '_'));
@@ -339,12 +538,34 @@
         let j = i + 1; while (idPart(text[j])) j++;
         const word = text.slice(i, j);
         let k = j; while (k < n && /\s/.test(text[k])) k++;
-        if (text[k] === '(' && /(?:TOP|CHOP|SOP|POP|DAT|MAT|COMP)$/.test(word)) sites.push({ start: i, end: j, type: word });
+        if (text[k] === '(' && /(?:TOP|CHOP|SOP|POP|DAT|MAT|COMP)$/.test(word)) sites.push({ start: i, end: j, type: word, paren: k });
         i = j; continue;
       }
       i++;
     }
+    // Ops are created in call-EXECUTION order (JS evaluates a call's arguments —
+    // hence any inline `TYPE(...)` in them — before the outer call). A call
+    // finishes at its matching ')', so sorting by that position yields creation
+    // order, which is how sites pair with evaluate().nodes. For flat/chained code
+    // this equals source order (a no-op); it only differs when ops are inlined.
+    for (const s of sites) s.close = matchParen(text, s.paren);
+    sites.sort((a, b) => a.close - b.close);
     return sites;
+  }
+
+  // Index of the ')' matching the '(' at `open`, skipping strings and comments.
+  function matchParen(text, open) {
+    let d = 0, i = open; const n = text.length;
+    while (i < n) {
+      const c = text[i];
+      if (c === '/' && text[i + 1] === '/') { while (i < n && text[i] !== '\n') i++; continue; }
+      if (c === '/' && text[i + 1] === '*') { i += 2; while (i < n && !(text[i] === '*' && text[i + 1] === '/')) i++; i += 2; continue; }
+      if (c === "'" || c === '"' || c === '`') { const q = c; i++; while (i < n && text[i] !== q) { if (text[i] === '\\') i++; i++; } i++; continue; }
+      if (c === '(') d++;
+      else if (c === ')') { d--; if (d === 0) return i; }
+      i++;
+    }
+    return n;
   }
 
   // ---- Extract non-default params from a describeOp schema ----------------

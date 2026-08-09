@@ -81,6 +81,15 @@ Engine bridge
 - **Live TOP thumbnails** — stream automatically while connected, painting each
   TOP's frame into its node and the **Viewer** pane; refreshes only cooked TOPs
   when the optional cook monitor is installed (`pollDirty`), else polls.
+- **WebRTC live viewer** — the *selected* node streams as a real-time video
+  track (Video Stream Out TOP + WebRTC DAT) instead of polled JPEGs, signalled
+  over the same WebSocket. Sub-100 ms, hardware-decoded; falls back to JPEG when
+  the WebRTC DAT isn't set up. Setup + design: [docs/THUMBNAIL-STREAMING.md](docs/THUMBNAIL-STREAMING.md).
+- **Live CHOP visualizer** — CHOP nodes plot their channel data on the node,
+  time-slice aware like TD: a **time-sliced** CHOP (LFO, audio) rolls its current
+  value into a scope (value moving over time); a **non-time-sliced** CHOP plots
+  its sample buffer as a waveform. Auto-scaled, per-channel colors (batched
+  `chopData` poll, ~10fps).
 - **Status badge menu** — auto-connects at launch; click the badge for
   **Reload from TD / Settings… / Disconnect**. File actions (**New / Open / Save**)
   live in the native macOS menu bar.
@@ -121,6 +130,13 @@ the mirror and have no stub answer):
 { op: 'snapshot' }                        // -> { network, ops:[{id,type,family,x,y,inputs,error,...}] }
 { op: 'listOpTypes' }                     // -> { catalog: { TOP:[...], CHOP:[...], ... } }
 { op: 'pollDirty' }                       // -> { dirty: ['noiseTOP1', ...] | null }
+
+// WebRTC viewer signaling (forwarded to TD, never touch the mirror; TD is the
+// offerer, so its offer + ICE arrive asynchronously as { kind:'rtc', sub:'offer'|'ice' } events)
+{ op: 'rtcStart',  id: 'noise1' }          // ask TD to open a connection + offer -> { conn }
+{ op: 'rtcAnswer', id: 'noise1', sdp }     // browser SDP answer
+{ op: 'rtcIce',    id: 'noise1', candidate }// trickle ICE candidate
+{ op: 'rtcStop',   id: 'noise1' }          // release the TD-side track
 ```
 
 Every command may carry `network: '/project1/geo1'` to operate inside a COMP;
@@ -155,11 +171,23 @@ Add an **Execute DAT** running [`touchdesigner/cook_monitor.py`](touchdesigner/c
 actually cooked (`pollDirty`) instead of polling all of them. Without it, the
 editor falls back to polling — no error either way.
 
-> **Updating a running TD:** every change to `webserver_callbacks.py` needs a
-> reload — re-paste it into the callbacks DAT (or pulse the WebServer DAT's
-> **Restart**). A TD on an older handler replies `unknown op: <verb>` for the
-> newer verbs; the editor degrades gracefully (built-in palette, poll-all
-> thumbnails, flat params) until you reload.
+### Optional: WebRTC live viewer
+
+Create a **WebRTC DAT** at `/project1/webrtc1` and point its **Callbacks DAT** at
+a Text DAT holding [`touchdesigner/webrtc_callbacks.py`](touchdesigner/webrtc_callbacks.py)
+(leave STUN/TURN empty for localhost). The selected node then streams as a
+real-time video track instead of polled JPEGs. Without it, the viewer keeps
+using JPEG thumbnails — no error either way. Design notes:
+[docs/THUMBNAIL-STREAMING.md](docs/THUMBNAIL-STREAMING.md).
+
+> **Updating a running TD:** paste `webserver_callbacks.py` into the callbacks
+> DAT **once**, then use the status-badge menu → **Push callbacks to TD** to ship
+> later edits: the editor reads the current file, writes it into the Callbacks
+> DAT, and restarts the WebServer DAT (it auto-reconnects). The push is
+> syntax-checked before install, so a typo can't brick the server. Manual
+> fallback: re-paste, or pulse the WebServer DAT's **Restart**. A TD on an older
+> handler (no `reloadCallbacks` verb) replies `unknown op`; paste once, then the
+> button works.
 
 ## Claude Code integration
 
@@ -217,6 +245,17 @@ out = noiseTOP({ period: 4 }).blurTOP({ size: 8 }).levelTOP({ gamma: 1.4 })
 // Wiring is expressed ONLY through construction (a.TYPE() and [a, b].TYPE()) —
 // there are no .to/.from methods and no wire()/chain() helpers.
 
+// base COMPs — a JS function body declares the sub-network inside the COMP:
+fx = baseCOMP(() => {
+  n   = noiseTOP()
+  out = n.blurTOP()          // these live INSIDE fx, at /project1/fx
+})
+lev = fx.levelTOP()          // wired in the PARENT network: fx → lev
+// Ops created in the body are nested under the COMP; wiring the COMP itself
+// (fx.levelTOP(), [fx, bg].compositeTOP()) happens in the parent network.
+// Only COMPs accept a function body — any other family throws. Offline the
+// canvas shows one network at a time; nested ops appear on Pull / apply to TD.
+
 // tuplet sugar → real TD params
 constantTOP({ color: [1, 0.5, 0] })    // → colorr/colorg/colorb
 transformTOP({ t: [0.5, 0, 0] })       // → tx/ty/tz
@@ -234,7 +273,7 @@ process**, so the renderer needs no `unsafe-eval`.
 ## Testing
 
 ```bash
-npm test          # bridge + MCP-server + DSL tests (42 assertions)
+npm test          # bridge + MCP-server + DSL tests (45 assertions)
 npm run mock-td   # run the mock engine to click around the editor without TD
 ```
 
