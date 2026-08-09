@@ -4,3 +4,7 @@ src/renderer/vendor/
 *.tdide.json
 .DS_Store
 __pycache__/
+
+# TouchDesigner binary project files / auto-saves
+*.toe
+touchdesigner/Backup/

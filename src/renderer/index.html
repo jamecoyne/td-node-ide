@@ -20,6 +20,7 @@
       </button>
       <div id="statusMenu" class="menu hidden">
         <button data-act="reload">Reload from TD</button>
+        <button data-act="pushcb">Push callbacks to TD</button>
         <button data-act="settings">Settings…</button>
         <div class="menu-sep"></div>
         <button data-act="toggle" id="menuToggle">Disconnect</button>
@@ -45,7 +46,9 @@
       <aside id="inspector">
         <div id="viewer" class="hidden">
           <div class="inspector-title">Viewer</div>
-          <div id="viewer-frame"><canvas id="viewer-canvas"></canvas></div>
+          <div id="viewer-frame">
+            <canvas id="viewer-canvas"></canvas>
+          </div>
         </div>
         <div class="inspector-title">Inspector</div>
         <div id="inspector-body"><div class="empty">No node selected</div></div>
@@ -69,6 +72,7 @@
     </main>
 
     <footer id="console">
+      <div id="console-resize" title="Drag to resize · ⌘J to hide"></div>
       <div class="console-title">Engine log</div>
       <div id="log"></div>
     </footer>
@@ -85,6 +89,24 @@
         </div>
       </div>
     </div>
+
+    <!-- Floating live preview of the selected node — visible in every mode
+         (code mode hides the inspector, so the viewer can't live there). -->
+    <div id="preview-float" class="hidden">
+      <div id="preview-head">
+        <span id="preview-title">preview</span>
+        <span id="viewer-badge" class="viewer-badge">live</span>
+        <button id="preview-close" title="Stop preview">✕</button>
+      </div>
+      <video id="viewer-video" autoplay muted playsinline></video>
+    </div>
+    <!-- Frame source for the all-nodes atlas stream; each node draws its cell
+         from this onto the canvas. NOT display:none — a hidden <video> gets its
+         decode throttled/suspended by Chromium after a few seconds, which would
+         freeze/black the previews. Kept a 2px near-transparent dot in the corner
+         so it stays "rendered" and keeps decoding. -->
+    <video id="atlas-video" autoplay muted playsinline
+           style="position:fixed; left:0; top:0; width:2px; height:2px; opacity:0.01; z-index:2147483647; pointer-events:none;"></video>
 
     <input id="fileInput" type="file" accept="application/json" class="hidden" />
     <!-- Shown while Esc is held: captures pan/zoom (mouse + trackpad) over the graph. -->

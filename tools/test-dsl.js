@@ -54,6 +54,28 @@ console.log('\nfan-out (one op feeding several)');
   ok('a feeds both b and c', g.edges.filter((e) => e.from === 'a').length === 2);
 }
 
+console.log('\nbase COMP sub-networks (function syntax)');
+{
+  const g = dsl.evaluate([
+    'fx = baseCOMP(() => {',
+    '  n = noiseTOP()',
+    '  out = n.blurTOP()',
+    '})',
+    'lev = fx.levelTOP()',
+  ].join('\n'));
+  const q = {}; g.nodes.forEach((n) => { q[n.id] = n; });
+  ok('COMP node lives in the top network', q.fx && q.fx.family === 'COMP' && q.fx.network === '/project1');
+  ok('function-body ops are nested under the COMP', q.n && q.n.network === '/project1/fx' && q.out.network === '/project1/fx');
+  ok('inner edge is scoped to the COMP network', g.edges.some((e) => e.from === 'n' && e.to === 'out' && e.network === '/project1/fx'));
+  ok('COMP output wires in the parent network', q.lev && q.lev.network === '/project1' && g.edges.some((e) => e.from === 'fx' && e.to === 'lev' && e.network === '/project1'));
+  ok('naming survives the multi-line body', q.n && q.out && q.fx);
+
+  // a non-COMP with a function body is an error
+  let threw = false;
+  try { dsl.evaluate('x = noiseTOP(() => {})'); } catch (e) { threw = /only COMPs/.test(e.message); }
+  ok('a function body on a non-COMP throws', threw);
+}
+
 console.log('\nlayout mirrors the code');
 {
   const g = dsl.evaluate(['a = noiseTOP()', 'b = a.blurTOP()', 'c = [a, b].compositeTOP()'].join('\n'));
