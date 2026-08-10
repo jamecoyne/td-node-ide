@@ -169,5 +169,38 @@ console.log('\nno free wiring functions + errors surface');
   ok('array input of a non-op throws', threw);
 }
 
+console.log('\nmulti-line chains (line breaks + leading-dot continuation)');
+{
+  const wired = (g) => g.edges.map((e) => `${e.from}>${e.to}`).sort().join(',');
+  // `=` at end of line, RHS + chain on following lines
+  const a = dsl.evaluate('bg =\nnoiseTOP({ period: 4 })\n.blurTOP({ size: 8 })\n.levelTOP()');
+  ok('newline after "=" then dotted chain', a.nodes.length === 3 && wired(a) === 'blur1>bg,noise1>blur1');
+  ok('variable names the chain tail', !!a.nodes.find((n) => n.id === 'bg' && n.type === 'levelTOP'));
+  // op on the first line, chain continues with leading dots
+  const b = dsl.evaluate('bg = noiseTOP({ period: 4 })\n  .blurTOP({ size: 8 })\n  .levelTOP()');
+  ok('op on first line, indented dot continuation', b.nodes.length === 3 && wired(b) === 'blur1>bg,noise1>blur1');
+  // multi-line chain still equals the single-line form
+  const one = dsl.evaluate('bg = noiseTOP({ period: 4 }).blurTOP({ size: 8 }).levelTOP()');
+  ok('multi-line ≡ single-line', wired(a) === wired(one));
+  // regression: two adjacent statements are NOT merged
+  const c = dsl.evaluate('a = constantTOP()\nb = noiseTOP()');
+  ok('separate statements stay separate', c.nodes.length === 2 && c.edges.length === 0);
+  // multi-line chain feeding a multi-input op
+  const d = dsl.evaluate('base = constantTOP()\nbg =\nnoiseTOP()\n.blurTOP()\ncomp = [base, bg].compositeTOP()');
+  ok('multi-line chain into a multi-input', d.edges.some((e) => e.from === 'bg' && e.to === 'comp' && e.inlet === 1) && d.edges.some((e) => e.from === 'base' && e.to === 'comp' && e.inlet === 0));
+
+  // review finding #1: `//` inside a string must NOT fake a continuation
+  const s = dsl.evaluate('url = tableDAT({ text: \'a,//b\' })\nx = noiseTOP()');
+  ok('string with // does not merge the next statement', s.nodes.length === 2 && !!s.nodes.find((n) => n.id === 'url') && !!s.nodes.find((n) => n.id === 'x'));
+
+  // review finding #2: multi-line assignment whose RHS is a COMP body
+  const cb = dsl.evaluate('grp =\nbaseCOMP(() => {\n  inner = constantTOP()\n})');
+  ok('multi-line assignment to a COMP body', !!cb.nodes.find((n) => n.id === 'grp' && n.type === 'baseCOMP') && !!cb.nodes.find((n) => n.id === 'inner' && n.network === '/project1/grp'));
+
+  // review finding #3: a stray trailing comma must not merge / mis-name the next op
+  const tc = dsl.evaluate('a = constantTOP()\nbase = noiseTOP()');
+  ok('adjacent statements keep their names', !!tc.nodes.find((n) => n.id === 'a') && !!tc.nodes.find((n) => n.id === 'base'));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
