@@ -73,8 +73,17 @@
 
     <footer id="console">
       <div id="console-resize" title="Drag to resize · ⌘J to hide"></div>
-      <div class="console-title">Engine log</div>
-      <div id="log"></div>
+      <div id="console-tabs">
+        <button class="console-tab active" data-tab="log">Engine log</button>
+        <button class="console-tab" data-tab="atlas">Atlas</button>
+      </div>
+      <div id="console-body">
+        <div id="log" class="console-pane active"></div>
+        <div id="atlas-pane" class="console-pane">
+          <canvas id="atlas-debug-canvas"></canvas>
+          <div id="atlas-pane-empty">Atlas stream not active — select previewable nodes to start it.</div>
+        </div>
+      </div>
     </footer>
 
     <div id="settingsOverlay" class="overlay hidden">

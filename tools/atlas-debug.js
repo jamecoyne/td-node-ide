@@ -63,6 +63,22 @@ async function retry(fn, n = 8, gapMs = 1000) {
     process.exit(0);
   }
 
+  if (process.argv.includes('retile')) {
+    // Drive the STATEFUL re-tile through a sequence of add/remove source sets and
+    // check every tile still lands after each rebuild (the add/remove bug).
+    const r = await retry(() => rpc('atlasRetile', {}));
+    console.log('\nRE-TILE sequence (add/remove on the same composite):');
+    let allOk = true;
+    for (const s of r.steps || []) {
+      const good = s.ok === s.total;
+      if (!good) allOk = false;
+      console.log(`  n=${s.n} atlas=${s.atlasW}x${s.atlasH}  ${s.ok}/${s.total} tiles correct  ${good ? '✅' : '❌'}`);
+      for (const f of s.fails || []) console.log(`      ${f.id}: ${f.err || `want ${JSON.stringify(f.want)} got ${JSON.stringify(f.got)} (d${f.d})`}`);
+    }
+    console.log(allOk ? '\n✅ re-tile stable across add/remove' : '\n❌ re-tile BREAKS on add/remove (see steps above)');
+    process.exit(allOk ? 0 : 1);
+  }
+
   process.stdout.write('→ querying atlasDebug…\n');
   const res = await retry(() => rpc('atlasDebug', {}));
   if (res.ok === false) { console.log('atlasDebug error:', res.error); process.exit(1); }

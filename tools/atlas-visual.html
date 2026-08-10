@@ -1,0 +1,104 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Atlas packing — visual test</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #141414; color: #ddd; font: 13px -apple-system, Menlo, monospace; }
+  header { padding: 12px 16px; border-bottom: 1px solid #333; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 14px; margin: 0 12px 0 0; font-weight: 600; }
+  button { background: #262626; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 5px 10px; cursor: pointer; font: inherit; }
+  button:hover { background: #333; }
+  button.danger { border-color: #d1493f; }
+  .info { margin-left: auto; color: #888; }
+  main { display: flex; gap: 16px; padding: 16px; flex-wrap: wrap; }
+  #stage { border: 1px solid #333; background: #0d0d0d; }
+  .cell-line { stroke: #333; stroke-width: 1; fill: none; stroke-dasharray: 3 3; }
+  .tile-label { fill: #000; font: 11px monospace; font-weight: 700; }
+  .legend { color: #888; max-width: 320px; line-height: 1.6; }
+  code { background: #222; padding: 1px 5px; border-radius: 3px; }
+</style>
+
+<header>
+  <h1>Atlas packing — visual test</h1>
+  <button onclick="add(256,256)">+ square</button>
+  <button onclick="add(1920,1080)">+ wide 16:9</button>
+  <button onclick="add(400,800)">+ tall 1:2</button>
+  <button class="danger" onclick="removeLast()">− last</button>
+  <button class="danger" onclick="removeFirst()">− first</button>
+  <button onclick="reset()">reset</button>
+  <span class="info" id="info"></span>
+</header>
+
+<main>
+  <svg id="stage" width="512" height="512" viewBox="0 0 512 512"></svg>
+  <div class="legend">
+    <p><b>What this shows.</b> The exact tile packing the engine computes
+    (mirror of <code>_atlas_build_srcs</code> / <code>tools/atlas-pack.js</code>).
+    Add and remove sources and watch the grid reflow — every tile should stay
+    inside its dashed cell, aspect-preserved, with no overlaps.</p>
+    <p><b>Debugging add/remove.</b> The packing itself is stable (see
+    <code>tools/test-atlas.js</code>). What broke in the live app was the WebRTC
+    stream: the atlas resolution changes with the grid, so the stream must
+    renegotiate on resize — verify the engine side with
+    <code>node tools/atlas-debug.js 127.0.0.1 9980 retile</code>.</p>
+    <p id="dims"></p>
+  </div>
+</main>
+
+<script>
+// Mirror of tools/atlas-pack.js (kept in sync). See that file for the source of truth.
+const round6 = (v) => Math.round(v * 1e6) / 1e6;
+function packAtlas(sources, cell = 128) {
+  const n = Math.max(1, sources.length);
+  const cols = Math.ceil(Math.sqrt(n));
+  const rows = Math.ceil(n / cols);
+  const atlasW = cols * cell, atlasH = rows * cell;
+  const cells = {};
+  sources.forEach((s, i) => {
+    const col = i % cols, row = Math.floor(i / cols);
+    const sw = s.w || 1, sh = s.h || 1;
+    const ar = sh ? sw / sh : 1;
+    const [cw, ch] = ar >= 1 ? [cell, cell / ar] : [cell * ar, cell];
+    const cx = col * cell + (cell - cw) / 2;
+    const cy = row * cell + (cell - ch) / 2;
+    cells[s.id] = [round6(cx / atlasW), round6(cy / atlasH), round6(cw / atlasW), round6(ch / atlasH)];
+  });
+  return { atlasW, atlasH, cols, rows, cell, cells };
+}
+
+let seq = 0;
+const sources = [];
+const add = (w, h) => { sources.push({ id: 'n' + (seq++), w, h }); render(); };
+const removeLast = () => { sources.pop(); render(); };
+const removeFirst = () => { sources.shift(); render(); };
+const reset = () => { sources.length = 0; seq = 0; ['a', 'b', 'c', 'd', 'e'].forEach(() => add(256, 256)); };
+
+function render() {
+  const svg = document.getElementById('stage');
+  const VIEW = 512;
+  if (!sources.length) { svg.innerHTML = ''; document.getElementById('info').textContent = 'empty'; return; }
+  const p = packAtlas(sources);
+  // fit the (possibly non-square) atlas into the square viewport, preserving aspect
+  const scale = Math.min(VIEW / p.atlasW, VIEW / p.atlasH);
+  const ox = (VIEW - p.atlasW * scale) / 2, oy = (VIEW - p.atlasH * scale) / 2;
+  const parts = [];
+  parts.push(`<rect x="${ox}" y="${oy}" width="${p.atlasW * scale}" height="${p.atlasH * scale}" fill="#0d0d0d" stroke="#555"/>`);
+  // dashed grid cells
+  for (let r = 0; r < p.rows; r++) for (let c = 0; c < p.cols; c++) {
+    parts.push(`<rect class="cell-line" x="${ox + c * p.cell * scale}" y="${oy + r * p.cell * scale}" width="${p.cell * scale}" height="${p.cell * scale}"/>`);
+  }
+  sources.forEach((s, i) => {
+    const f = p.cells[s.id];
+    const x = ox + f[0] * p.atlasW * scale, y = oy + f[1] * p.atlasH * scale;
+    const w = f[2] * p.atlasW * scale, h = f[3] * p.atlasH * scale;
+    const hue = Math.round((i / sources.length) * 360);
+    parts.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="hsl(${hue} 80% 55%)" stroke="#000"/>`);
+    parts.push(`<text class="tile-label" x="${x + w / 2}" y="${y + h / 2 + 4}" text-anchor="middle">${s.id}</text>`);
+  });
+  svg.innerHTML = parts.join('');
+  document.getElementById('info').textContent = `${sources.length} sources · atlas ${p.atlasW}×${p.atlasH} · grid ${p.cols}×${p.rows}`;
+  document.getElementById('dims').innerHTML = `atlas <b>${p.atlasW}×${p.atlasH}</b> — changes on add/remove, which is why the live stream must renegotiate on resize.`;
+}
+
+reset();
+</script>

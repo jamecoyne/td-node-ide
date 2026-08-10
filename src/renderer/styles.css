@@ -387,10 +387,29 @@ input.expr { font-family: "SF Mono", Menlo, monospace; color: #9ecbff !important
 #console-resize:hover { background: var(--line); }
 body.console-hidden { --console-h: 0px; }
 body.console-hidden #console { display: none; }
-.console-title { flex: 0 0 auto; padding-top: 6px; }
-#log { flex: 1 1 auto; overflow-y: auto;
+/* Tab bar */
+#console-tabs { flex: 0 0 auto; display: flex; gap: 2px; padding-top: 4px; }
+.console-tab {
+  background: none; border: none; color: var(--muted); cursor: pointer;
+  font: inherit; font-size: 11px; letter-spacing: .03em; text-transform: uppercase;
+  padding: 4px 10px; border-radius: 4px 4px 0 0; border-bottom: 2px solid transparent;
+}
+.console-tab:hover { color: var(--text); }
+.console-tab.active { color: var(--text); border-bottom-color: var(--accent); }
+/* Body holds the two panes; each fills it, only the active one shows. */
+#console-body { flex: 1 1 auto; position: relative; overflow: hidden; }
+.console-pane { position: absolute; inset: 0; display: none; }
+.console-pane.active { display: block; }
+#log { overflow-y: auto; height: 100%;
   font-family: "SF Mono", Menlo, monospace; font-size: 11px; line-height: 1.6;
   user-select: text; -webkit-user-select: text; cursor: text; }
 #log .l { color: var(--muted); }
 #log .l .t { color: var(--accent); }
 #log .l.err .t { color: #d1493f; }
+/* Atlas debug pane */
+#atlas-pane { padding: 6px 0; }
+/* Fill the pane height, keep the atlas aspect (backing store is the frame size),
+   left-aligned — object-fit in a wide/short pane just buried it in black bars. */
+#atlas-debug-canvas { display: none; height: 100%; width: auto; max-width: 100%; background: #000;
+  border: 1px solid var(--line); box-sizing: border-box; }
+#atlas-pane-empty { color: var(--muted); font-size: 11px; padding: 8px 2px; }
