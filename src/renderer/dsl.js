@@ -296,28 +296,61 @@
     }
     return d;
   }
+  // The code portion of a line with string literals collapsed to a placeholder
+  // and any line comment removed — string/comment-aware like bracketDelta, so a
+  // `//` or an operator inside a string can't fake a line continuation.
+  function codeOnly(s) {
+    let r = '', i = 0;
+    while (i < s.length) {
+      const c = s[i];
+      if (c === '/' && s[i + 1] === '/') break;                       // line comment
+      if (c === "'" || c === '"' || c === '`') {                      // string → single placeholder token
+        const q = c; i++;
+        while (i < s.length && s[i] !== q) { if (s[i] === '\\') i++; i++; }
+        i++; r += 'S'; continue;
+      }
+      r += c; i++;
+    }
+    return r.replace(/\s+$/, '');
+  }
+  // A statement spills onto the next line when it ends with `=` / `.` / `&&` / `||`
+  // / `=>`, or the next code line begins with `.` / `&&` / `||`. (Openers like `(`
+  // `[` `{` are handled by bracket depth, so they stay out of this set.)
+  const OPEN_END = /(?:[=.]|&&|\|\||=>)$/;
+  const CONT_START = /^\s*(?:\.|&&|\|\|)/;
   function injectNames(src) {
+    const lines = src.split('\n');
+    const nextCont = (i) => {                            // does a following (non-blank) code line continue?
+      for (let j = i + 1; j < lines.length; j++) { if (codeOnly(lines[j]) === '') continue; return CONT_START.test(lines[j]); }
+      return false;
+    };
     const out = [];
     let depth = 0;
-    const pending = [];   // renames deferred until a multi-line RHS (e.g. a COMP fn body) closes
-    for (const line of src.split('\n')) {
+    const stack = [];   // deferred renames: { name, indent, level } — fired when the statement completes
+    const rename = (name, indent) => out.push(`${indent}__rename(${JSON.stringify(name)}, ${name});`);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       const before = depth;
+      depth = before + bracketDelta(line);
+      // A leading-dot / bare continuation line never matches `NAME =`, so ordinary
+      // assignment detection is safe here; nested-body assignments (a COMP fn) are
+      // detected too and simply fire before the enclosing statement (LIFO).
       const m = line.match(/^(\s*)(?:(const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?!=)/);
       if (m) {
         out.push(m[2] ? line : `${m[1]}var ${line.slice(m[1].length)}`);
-        depth = before + bracketDelta(line);
-        if (depth <= before) out.push(`${m[1]}__rename(${JSON.stringify(m[3])}, ${m[3]});`);
-        else pending.push({ name: m[3], indent: m[1], level: before });
+        stack.push({ name: m[3], indent: m[1], level: before });
       } else {
         out.push(line);
-        depth = before + bracketDelta(line);
       }
-      while (pending.length && depth <= pending[pending.length - 1].level) {
-        const p = pending.pop();
-        out.push(`${p.indent}__rename(${JSON.stringify(p.name)}, ${p.name});`);
+      // Fire deferred renames whose statement is now complete: back to its start
+      // depth AND this line doesn't end open AND the next line doesn't continue it.
+      while (stack.length && depth <= stack[stack.length - 1].level
+             && !OPEN_END.test(codeOnly(line)) && !nextCont(i)) {
+        const p = stack.pop();
+        rename(p.name, p.indent);
       }
     }
-    while (pending.length) { const p = pending.pop(); out.push(`${p.indent}__rename(${JSON.stringify(p.name)}, ${p.name});`); }
+    while (stack.length) { const p = stack.pop(); rename(p.name, p.indent); }
     return out.join('\n');
   }
 
