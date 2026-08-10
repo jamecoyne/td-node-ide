@@ -9,7 +9,7 @@
     "dev": "node tools/vendor.js && electron . --enable-logging",
     "mock-td": "node tools/mock-td-server.js",
     "mcp": "node tools/td-mcp-server.js",
-    "test": "node tools/test.js && node tools/test-mcp.js && node tools/test-dsl.js"
+    "test": "node tools/test.js && node tools/test-mcp.js && node tools/test-dsl.js && node tools/test-handoff.js"
   },
   "author": "",
   "license": "MIT",

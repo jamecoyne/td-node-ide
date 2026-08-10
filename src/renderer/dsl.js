@@ -589,5 +589,49 @@
     return pars;
   }
 
-  return { evaluate, codegen, expr, familyOf, labelOf, BUILTIN_CATALOG, MULTI_IN, mergeCatalog, parsFromSchema, opSites };
+  // ---- DSL → TD handoff: plan the commands that make TD match the graph -----
+  // Pure and Node-testable. Given the evaluated graph and the current engine
+  // state per network (`existingByNet[net] = snapshot.ops[]`), return the ordered
+  // command list: create/update ops + params, wire edges, then delete ops and
+  // disconnect inlets the graph no longer has. The graph is authoritative.
+  function planApply(graph, existingByNet, opts) {
+    opts = opts || {};
+    const top = (graph && graph.network) || opts.network || '/project1';
+    const netOf = (n) => n.network || top;
+    const nodes = (graph && graph.nodes) || [];
+    const edges = (graph && graph.edges) || [];
+    const nets = [...new Set([top, ...nodes.map(netOf)])];
+    const existIds = {}, existInlets = {};
+    for (const net of nets) {
+      const ops = (existingByNet && existingByNet[net]) || [];
+      existIds[net] = new Set(ops.map((o) => o.id));
+      existInlets[net] = [];
+      for (const o of ops) for (const inp of (o.inputs || [])) existInlets[net].push(o.id + '|' + inp.inlet);
+    }
+    const wanted = {};
+    for (const n of nodes) (wanted[netOf(n)] = wanted[netOf(n)] || new Set()).add(n.id);
+    const cmds = [];
+    for (const n of nodes) {
+      const net = netOf(n);
+      if (existIds[net] && existIds[net].has(n.id)) cmds.push({ op: 'moveOp', id: n.id, x: n.x, y: n.y, network: net });
+      else cmds.push({ op: 'createOp', type: n.type, id: n.id, x: n.x, y: n.y, network: net });
+      for (const [par, val] of Object.entries(n.pars || {})) {
+        if (val && val.__expr !== undefined) cmds.push({ op: 'setPar', id: n.id, par, value: val.__expr, mode: 'expr', network: net });
+        else cmds.push({ op: 'setPar', id: n.id, par, value: val, network: net });
+      }
+    }
+    for (const e of edges) cmds.push({ op: 'connect', from: e.from, to: e.to, inlet: e.inlet, network: e.network || top });
+    const wantedInlets = new Set(edges.map((e) => (e.network || top) + '|' + e.to + '|' + e.inlet));
+    for (const net of nets) {
+      for (const id of existIds[net]) if (!wanted[net] || !wanted[net].has(id)) cmds.push({ op: 'deleteOp', id, network: net });
+      for (const k of existInlets[net]) {
+        const i = k.indexOf('|'); const to = k.slice(0, i), inlet = k.slice(i + 1);
+        if (wanted[net] && wanted[net].has(to) && !wantedInlets.has(net + '|' + to + '|' + inlet))
+          cmds.push({ op: 'disconnect', to, inlet: Number(inlet), network: net });
+      }
+    }
+    return cmds;
+  }
+
+  return { evaluate, codegen, planApply, expr, familyOf, labelOf, BUILTIN_CATALOG, MULTI_IN, mergeCatalog, parsFromSchema, opSites };
 });

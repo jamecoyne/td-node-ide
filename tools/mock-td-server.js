@@ -57,13 +57,20 @@ function apply(cmd) {
       if (o) { o.x = cmd.x; o.y = cmd.y; }
       return { ok: true };
     }
-    case 'connect':
-      graph.connections.push({ net, from: cmd.from, to: cmd.to, inlet: cmd.inlet || 0 });
+    case 'connect': {
+      // An input inlet holds at most one connection — replace, like real TD.
+      const inlet = cmd.inlet || 0;
+      graph.connections = graph.connections.filter((c) => !(c.net === net && c.to === cmd.to && c.inlet === inlet));
+      graph.connections.push({ net, from: cmd.from, to: cmd.to, inlet });
       return { ok: true };
-    case 'disconnect':
+    }
+    case 'disconnect': {
+      // Clear an inlet by (to, inlet); `from` is optional (real TD ignores it).
+      const inlet = cmd.inlet || 0;
       graph.connections = graph.connections.filter(
-        (c) => !(c.net === net && c.from === cmd.from && c.to === cmd.to && c.inlet === (cmd.inlet || 0)));
+        (c) => !(c.net === net && c.to === cmd.to && c.inlet === inlet && (cmd.from === undefined || c.from === cmd.from)));
       return { ok: true };
+    }
     case 'deleteOp':
       delete graph.ops[key(net, cmd.id)];
       graph.connections = graph.connections.filter(

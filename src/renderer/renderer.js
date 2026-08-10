@@ -1582,7 +1582,7 @@ if (window.appMenu) window.appMenu.onAction((action) => {
   else if (action === 'save') saveGraph();
   else if (action === 'fit') fitGraph();
   else if (action === 'pull') dslPull();
-  else if (action === 'prune') dslApply(true);
+  else if (action === 'prune') dslApply();
 });
 
 // ===========================================================================
@@ -1813,36 +1813,25 @@ function scheduleAutoRefresh() {
 // ===========================================================================
 //  DSL apply / pull  (source ⇄ graph handled by the Monaco panel below)
 // ===========================================================================
-async function applyDSLGraph(graph, opts = {}) {
+async function applyDSLGraph(graph) {
   if (!graph) return;
   if (!wsConnected) { applyDSLLocal(graph); return; }
   const top = graph.network || network;
   const netOf = (n) => n.network || top;
-  // Snapshot every network the DSL touches (COMP sub-networks included), so the
-  // create/move/prune diff is scoped per network. Parent COMPs are created
-  // before their children (graph order), so their sub-networks exist by then.
-  const nets = [...new Set(graph.nodes.map(netOf))];
-  const existing = {};
+  // The DSL is the single source of truth. Snapshot every network the graph
+  // touches PLUS the top network (so an emptied top still prunes), then let the
+  // pure planner (tested in tools/test-handoff.js) produce the exact command
+  // sequence that makes TD match the graph — create/update, wire, delete, unwire.
+  const nets = [...new Set([top, ...graph.nodes.map(netOf)])];
+  const existingByNet = {};
   for (const net of nets) {
     const snap = await cmd({ op: 'snapshot', network: net });
-    existing[net] = new Set((((snap && snap.ops) || [])).map((o) => o.id));
+    existingByNet[net] = (snap && snap.ops) || [];
   }
-  const wanted = {};
-  for (const n of graph.nodes) (wanted[netOf(n)] = wanted[netOf(n)] || new Set()).add(n.id);
-  for (const n of graph.nodes) {
-    const net = netOf(n);
-    if (existing[net] && existing[net].has(n.id)) await cmd({ op: 'moveOp', id: n.id, x: n.x, y: n.y, network: net });
-    else await cmd({ op: 'createOp', type: n.type, id: n.id, x: n.x, y: n.y, network: net });
-    for (const [par, val] of Object.entries(n.pars || {})) {
-      if (val && val.__expr !== undefined) await cmd({ op: 'setPar', id: n.id, par, value: val.__expr, mode: 'expr', network: net });
-      else await cmd({ op: 'setPar', id: n.id, par, value: val, network: net });
-    }
-  }
-  for (const e of graph.edges) await cmd({ op: 'connect', from: e.from, to: e.to, inlet: e.inlet, network: e.network || top });
-  if (opts.prune) for (const net of nets) for (const id of existing[net]) if (!wanted[net] || !wanted[net].has(id)) await cmd({ op: 'deleteOp', id, network: net });
+  for (const c of window.TDDSL.planApply(graph, existingByNet, { network: top })) await cmd(c);
   await refreshFromTD({ preserveView: true, quiet: true });
   const comps = new Set(nets).size - 1;
-  log(`applied DSL → TD: ${graph.nodes.length} ops, ${graph.edges.length} wires${comps > 0 ? `, ${comps} sub-network(s)` : ''}${opts.prune ? ' (pruned)' : ''}`);
+  log(`applied DSL → TD: ${graph.nodes.length} ops, ${graph.edges.length} wires${comps > 0 ? `, ${comps} sub-network(s)` : ''}`);
 }
 
 function applyDSLLocal(graph) {
@@ -2150,8 +2139,8 @@ async function openDSLEditor() {
       fontFamily: 'SF Mono, Menlo, monospace', fontSize: 12, minimap: { enabled: false },
       automaticLayout: true, scrollBeyondLastLine: false, tabSize: 2,
     });
-    dslEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => dslApply(false));
-    dslEditor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.Enter, () => dslApply(false));
+    dslEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => dslApply());
+    dslEditor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.Enter, () => dslApply());
     // Cursor / selection in the DSL drives selection + framing on the canvas.
     dslEditor.onDidChangeCursorSelection(() => syncSelectionFromDSL());
     dslEditor.onDidChangeModelContent(() => scheduleSiteRebuild());
@@ -2174,7 +2163,7 @@ function tokenAt(lineText, column, re) {
 // Drag horizontally on a number to scrub it, or on true/false to toggle it
 // (Strudel-style), live-applying to TD. A plain click still places the cursor.
 let scrubApplyTimer = null;
-function scheduleScrubApply() { clearTimeout(scrubApplyTimer); scrubApplyTimer = setTimeout(() => dslApply(false), 120); }
+function scheduleScrubApply() { clearTimeout(scrubApplyTimer); scrubApplyTimer = setTimeout(() => dslApply(), 120); }
 function setupInlineScrub(monaco, editor) {
   const dom = editor.getDomNode(); if (!dom) return;
   let cand = null, scrubbing = false;
@@ -2220,7 +2209,7 @@ function setupInlineScrub(monaco, editor) {
   window.addEventListener('mouseup', () => {
     if (!cand) return;
     if (!scrubbing) editor.setPosition(cand.pos);   // was a click → place cursor
-    else { document.body.style.cursor = ''; dslApply(false); }
+    else { document.body.style.cursor = ''; dslApply(); }
     cand = null; scrubbing = false;
   });
 }
@@ -2236,15 +2225,17 @@ function showDslError(msg) {
 }
 function clearDslError() { document.getElementById('dsl-error').classList.add('hidden'); }
 
-async function dslApply(prune) {
+// Apply the DSL as the authoritative graph: TD is made to match it exactly
+// (creates, updates, and removes ops/wires the DSL no longer has).
+async function dslApply() {
   if (!dslEditor) return;
   setDslStatus('evaluating…', '#e0a92b');
   const res = await window.dsl.eval(dslEditor.getValue(), catalog);
   if (!res || !res.ok) { showDslError(res && res.error); setDslStatus('error', '#d1493f'); return; }
   clearDslError();
-  await applyDSLGraph(res.graph, { prune });
+  await applyDSLGraph(res.graph);
   rebuildDSLSites();
-  setDslStatus(prune ? 'applied + pruned' : 'applied', '#3fb950');
+  setDslStatus('applied', '#3fb950');
 }
 async function dslPull() {
   setDslStatus('pulling…', '#e0a92b');
@@ -2256,7 +2247,7 @@ async function dslPull() {
   rebuildDSLSites();
   clearDslError(); setDslStatus(`pulled ${graph.nodes.length} ops`, '#3fb950');
 }
-document.getElementById('updateBtn').addEventListener('click', () => dslApply(false));
+document.getElementById('updateBtn').addEventListener('click', () => dslApply());
 
 // Map declared variables → op ids so the cursor can resolve either one.
 function buildDSLVarMap(text) {
