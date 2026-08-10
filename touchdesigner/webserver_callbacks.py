@@ -581,6 +581,69 @@ def _atlas_probe(cmd):
     return True, {'atlasW': aw, 'atlasH': ah, 'result': result}
 
 
+def _atlas_retile_probe(cmd):
+    """Exercise the STATEFUL re-tile (what breaks on add/remove): build the atlas
+    with one set of distinct-colour sources, then rebuild it on the SAME
+    composite for a sequence of changed sets (adds and removes), sampling after
+    each so we can tell whether every tile still lands on its reported rect."""
+    import colorsys
+    net = op(WEBRTC_NET)
+    if net is None:
+        return False, {'error': 'no network'}
+    pool = int(cmd.get('pool', 8))
+    steps = cmd.get('steps') or [[0, 1, 2, 3], [0, 1, 2, 3, 4, 5], [0, 1, 2], [0, 1, 2, 3, 4, 5, 6, 7], [0, 1]]
+    consts = []
+    for i in range(pool):
+        p = net.op('tdide_rt%d' % i) or net.create(constantTOP, 'tdide_rt%d' % i)
+        rgb = colorsys.hsv_to_rgb(i / float(pool), 1.0, 1.0)
+        for nm, vv in (('colorr', rgb[0]), ('colorg', rgb[1]), ('colorb', rgb[2]), ('alpha', 1),
+                       ('outputresolution', 'custom'), ('resolutionw', 200), ('resolutionh', 200)):
+            try:
+                setattr(p.par, nm, vv)
+            except Exception:
+                pass
+        consts.append((p, [round(x, 3) for x in rgb]))
+    results = []
+    for step in steps:
+        step = [i for i in step if 0 <= i < pool]
+        srcs = [consts[i][0] for i in step]
+        oids = ['rt%d' % i for i in step]
+        comp, aw, ah, cells = _atlas_build_srcs(net, srcs, oids, 128, 'tdide_probe_atlas')
+        try:
+            comp.cook(force=True)
+            comp.cook(force=True)
+        except Exception:
+            pass
+        okc, fails = 0, []
+        for idx in step:
+            oid, pc, f = 'rt%d' % idx, consts[idx][1], cells['rt%d' % idx]
+            cxf, cyf = f[0] + f[2] / 2.0, f[1] + f[3] / 2.0
+            try:
+                got = [round(float(v), 3) for v in comp.sample(x=int(cxf * comp.width), y=int((1 - cyf) * comp.height))[:3]]
+            except Exception as e:
+                fails.append({'id': oid, 'err': str(e)})
+                continue
+            d = sum(abs(pc[k] - got[k]) for k in range(3))
+            if d < 0.1:
+                okc += 1
+            else:
+                fails.append({'id': oid, 'want': pc, 'got': got, 'd': round(d, 3)})
+        results.append({'n': len(step), 'atlasW': int(comp.width), 'atlasH': int(comp.height),
+                        'ok': okc, 'total': len(step), 'fails': fails})
+    for p, _ in consts:
+        try:
+            p.destroy()
+        except Exception:
+            pass
+    for c in list(net.children):
+        if c.name.startswith('tdide_ax_tdide_probe_atlas_') or c.name == 'tdide_probe_atlas':
+            try:
+                c.destroy()
+            except Exception:
+                pass
+    return True, {'steps': results}
+
+
 def _atlas_debug(cmd):
     """Build the atlas and INSPECT it: which Layout params actually applied, the
     wired inputs, and a color sample at each expected cell center. If the samples
@@ -729,8 +792,16 @@ def _atlas_set(cmd, webServerDAT, client):
     if vso is None:
         vso = net.create(videostreamoutTOP, 'tdide_atlas_vso')
     vso.inputConnectors[0].connect(layout)
+    # Cap the ENCODE resolution (aspect-preserved) so a large grid doesn't
+    # overwhelm the software VP8 encoder — that starved the stream of frames and
+    # showed up as a black atlas. The composite stays full-res; the renderer uses
+    # fractional cell rects + the atlas aspect, so a scaled encode is transparent.
+    ENC_MAX = 384
+    escale = min(1.0, ENC_MAX / float(max(atlasW, atlasH, 1)))
+    encW = max(2, int(round(atlasW * escale / 2)) * 2)
+    encH = max(2, int(round(atlasH * escale / 2)) * 2)
     for name, val in (('outputresolution', 'custom'),
-                      ('resolutionw', atlasW), ('resolutionh', atlasH),
+                      ('resolutionw', encW), ('resolutionh', encH),
                       ('fps', 20), ('bitratemode', 'constant'),
                       ('avgbitrate', 20), ('maxbitrate', 30),
                       ('active', True)):
@@ -1071,6 +1142,9 @@ def _handle(cmd, webServerDAT=None, client=None):
 
     if op_name == 'atlasProbe':
         return _atlas_probe(cmd)
+
+    if op_name == 'atlasRetile':
+        return _atlas_retile_probe(cmd)
 
     if op_name == 'rtcAnswer':
         return _rtc_answer(cmd)

@@ -970,7 +970,7 @@ function atlasStop(reason) {
   atlas.seq++;
   if (atlas.pc) { try { atlas.pc.close(); } catch (_) {} }
   atlas.pc = null; atlas.haveRemote = false; atlas.pendingIce = []; atlas.live = false;
-  atlas.cells = null; atlas.ids = [];
+  atlas.connecting = false; atlas.cells = null; atlas.ids = [];
   try { atlasVideo.srcObject = null; } catch (_) {}
   if (atlas.timer) { clearTimeout(atlas.timer); atlas.timer = 0; }
   removeAtlasDebug();
@@ -1003,8 +1003,9 @@ function atlasBeginPeer() {
       }
     } catch (_) {}
     atlas.live = true; atlasLoop();
-    setTimeout(() => log(`atlas video ${atlasVideo.videoWidth}×${atlasVideo.videoHeight} `
-      + `(packed atlas ${atlas.arW}×${atlas.arH})`), 1500);
+    // Frames confirmed? The single atlasWatchdog (started in atlasSync) decides;
+    // if they arrive early, clear the "connecting" gate so re-tiles can resume.
+    if (atlasVideo.readyState >= 2 && atlasVideo.videoWidth) { atlas.connecting = false; atlas.stallRetries = 0; }
   };
   pc.onconnectionstatechange = () => {
     if (seq !== atlas.seq || atlas.pc !== pc) return;
@@ -1024,6 +1025,7 @@ async function atlasSync() {
   const starting = !atlas.pc;
   if (starting && !atlasBeginPeer()) return;
   const seq = atlas.seq;
+  const prevW = atlas.arW, prevH = atlas.arH, wasLive = atlas.live;
   const res = await cmd({ op: 'atlasSet', ids, cell: atlas.cell });
   if (seq !== atlas.seq) return;
   if (!res || res.ok === false) {
@@ -1032,22 +1034,52 @@ async function atlasSync() {
     atlasStop();
     return;
   }
+  const newW = res.atlasW || 1, newH = res.atlasH || 1;
+  // Adding/removing nodes changes the grid, hence the atlas encode resolution.
+  // The WebRTC track was negotiated for the old size and TD can't switch it
+  // mid-stream, so the browser would keep decoding the old frame while we crop
+  // against the new dimensions — the "broken after add/remove" bug. Renegotiate
+  // the stream from scratch whenever the resolution changes on a live atlas.
+  if (!starting && wasLive && (newW !== prevW || newH !== prevH)) {
+    log(`atlas resized ${prevW}×${prevH} → ${newW}×${newH}; renegotiating stream`);
+    atlasStop('resized');   // tears down the peer + rtcStop (TD drops the old session)
+    atlasSync();            // fresh negotiation at the new resolution
+    return;
+  }
   atlas.cell = res.cell || atlas.cell;
   atlas.ids = res.ids || ids;
   atlas.cells = res.cells || null;             // {id: [x,y,w,h] fractions}
-  atlas.arW = res.atlasW || 1; atlas.arH = res.atlasH || 1;
+  atlas.arW = newW; atlas.arH = newH;
   log(`atlas: ${atlas.ids.length} previews, packed ${res.atlasW}×${res.atlasH}`
     + (res.handlerVersion ? ` [TD v${res.handlerVersion}]` : ' [TD: OLD handler — Push callbacks to TD]'));
-  // The first attempt's offer reliably stalls (cold build); fail fast so the
-  // rebuild-retry (which connects) happens in ~2.5s instead of 9s.
-  if (starting) setTimeout(() => { if (seq === atlas.seq && atlas.pc && !atlas.haveRemote) atlasStop('offer timeout'); }, 2500);
+  // One patient watchdog owns retries: the cold-start offer often stalls and the
+  // encoder needs a moment for the first frame. `connecting` gates atlasMaintain
+  // so per-tick re-syncs don't pile on and churn the stream mid-negotiation.
+  if (starting) { atlas.connecting = true; setTimeout(() => atlasWatchdog(seq), 6000); }
   draw();
+}
+
+// Sole atlas retry driver: a few seconds after a (re)start, if frames aren't
+// flowing yet, restart once more; after a few tries fall back to JPEG previews.
+function atlasWatchdog(seq) {
+  if (seq !== atlas.seq || !atlas.pc) return;              // superseded / torn down
+  if (atlasVideo.readyState >= 2 && atlasVideo.videoWidth) {
+    atlas.connecting = false; atlas.stallRetries = 0;       // frames flowing → done
+    return;
+  }
+  if ((atlas.stallRetries = (atlas.stallRetries || 0) + 1) <= 3) {
+    log(`atlas stream not ready; retrying (${atlas.stallRetries})`);
+    atlasStop('retry'); atlasSync();
+  } else {
+    log('atlas stream unavailable; using JPEG previews', true);
+    rtc.disabled = true; atlas.connecting = false; atlasStop('gave up');
+  }
 }
 
 // Re-sync only when the previewable id set actually changes (called from the
 // existing thumbnail tick, so we don't hook every mutation path).
 function atlasMaintain() {
-  if (!rtcAvailable()) return;
+  if (!rtcAvailable() || atlas.connecting) return;   // don't pile on mid-negotiation
   if (previewableIds().join('|') !== atlas.reqKey) atlasSync();   // only on a real change
 }
 
@@ -1080,56 +1112,54 @@ function atlasLoop() {
   atlas.timer = setTimeout(atlasLoop, 42);   // ~24fps
 }
 
-// ---- Debug view: the raw packed atlas frame + reported cell rects, pinned in
-// the Engine log, updated live. Shows exactly what TD is sending and where each
-// tile is, for diagnosing packing/aspect issues.
-let atlasDebugEl = null;
-function ensureAtlasDebug() {
-  if (atlasDebugEl) return atlasDebugEl;
-  const wrap = document.createElement('div');
-  wrap.id = 'atlas-debug';
-  wrap.style.cssText = 'position:sticky; top:0; z-index:2; background:var(--panel); padding:4px 0 6px; border-bottom:1px solid var(--line); margin-bottom:4px;';
-  wrap.innerHTML = '<div style="color:#06D6A0; font-size:9px; letter-spacing:.05em; text-transform:uppercase; margin-bottom:3px;">atlas debug</div>';
-  const c = document.createElement('canvas');
-  c.width = 260; c.height = 150;
-  c.style.cssText = 'display:block; border:1px solid var(--line); background:#000; max-width:100%;';
-  wrap.appendChild(c);
-  const logEl = document.getElementById('log');
-  logEl.insertBefore(wrap, logEl.firstChild);
-  atlasDebugEl = { wrap, canvas: c };
-  return atlasDebugEl;
-}
-function removeAtlasDebug() {
-  if (atlasDebugEl) { atlasDebugEl.wrap.remove(); atlasDebugEl = null; }
-}
+// ---- Atlas debug view: the raw packed atlas frame + the crop region + reported
+// cell rects, drawn live into the dedicated "Atlas" console tab. Shows exactly
+// what TD is streaming and where each tile lands, for diagnosing packing/aspect
+// (esp. add/remove re-tiles). The pane is always present; it renders when the
+// atlas is live and shows an "not active" note otherwise.
+function removeAtlasDebug() { updateAtlasDebug(); }   // stop → falls back to the empty state
 function updateAtlasDebug() {
+  const canvas = document.getElementById('atlas-debug-canvas');
+  const empty = document.getElementById('atlas-pane-empty');
+  if (!canvas) return;
   const vw = atlasVideo.videoWidth, vh = atlasVideo.videoHeight;
-  if (!atlas.live || atlasVideo.readyState < 2 || !vw || !vh) return;
-  const { canvas: c } = ensureAtlasDebug();
-  const g = c.getContext('2d');
-  // fit the raw atlas frame into the debug canvas (preserve the video's aspect)
-  const ar = vw / vh, cr = c.width / c.height;
-  let dw = c.width, dh = c.height;
-  if (ar > cr) dh = c.width / ar; else dw = c.height * ar;
-  const dx = (c.width - dw) / 2, dy = (c.height - dh) / 2;
-  g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
-  g.drawImage(atlasVideo, dx, dy, dw, dh);
-  // the grid region within the (possibly off-aspect) video
-  const atlasAR = atlas.arW / atlas.arH;
+  const live = atlas.live && atlasVideo.readyState >= 2 && !!vw && !!vh;
+  canvas.style.display = live ? 'block' : 'none';
+  if (empty) empty.style.display = live ? 'none' : 'block';
+  if (!live) return;
+  // Backing store = native encoded frame; CSS scales it to the pane height, so
+  // overlays can be drawn in plain video-pixel coordinates.
+  if (canvas.width !== vw) canvas.width = vw;
+  if (canvas.height !== vh) canvas.height = vh;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, vw, vh);
+  try { g.drawImage(atlasVideo, 0, 0, vw, vh); } catch (_) { return; }
+  // grid region within the (possibly off-aspect) video frame
+  const atlasAR = atlas.arW / atlas.arH, ar = vw / vh;
   let gw = vw, gh = vh, gx = 0, gy = 0;
   if (ar > atlasAR) { gw = vh * atlasAR; gx = (vw - gw) / 2; }
   else if (ar < atlasAR) { gh = vw / atlasAR; gy = (vh - gh) / 2; }
-  const mx = (px) => dx + (px / vw) * dw, my = (py) => dy + (py / vh) * dh;
-  g.strokeStyle = '#333'; g.strokeRect(mx(gx), my(gy), (gw / vw) * dw, (gh / vh) * dh);  // crop region
-  g.font = '8px monospace'; g.textBaseline = 'top';
+  const lw = Math.max(1, Math.round(vw / 320));
+  g.strokeStyle = '#555'; g.lineWidth = lw; g.strokeRect(gx, gy, gw, gh);
+  g.font = `${Math.max(10, Math.round(vw / 30))}px monospace`; g.textBaseline = 'top';
   if (atlas.cells) for (const [id, f] of Object.entries(atlas.cells)) {
     const fx = atlas.flipX ? (1 - f[0] - f[2]) : f[0];
     const rx = gx + fx * gw, ry = gy + f[1] * gh, rw = f[2] * gw, rh = f[3] * gh;
-    g.strokeStyle = '#06D6A0'; g.lineWidth = 1;
-    g.strokeRect(mx(rx), my(ry), (rw / vw) * dw, (rh / vh) * dh);
-    g.fillStyle = '#06D6A0'; g.fillText(id, mx(rx) + 2, my(ry) + 2);
+    g.strokeStyle = '#06D6A0'; g.lineWidth = lw; g.strokeRect(rx, ry, rw, rh);
+    g.fillStyle = 'rgba(0,0,0,.6)'; g.fillRect(rx + lw, ry + lw, g.measureText(id).width + 6, 16);
+    g.fillStyle = '#06D6A0'; g.fillText(id, rx + lw + 3, ry + lw + 2);
   }
 }
+
+// Console tabs (Engine log / Atlas). Switching to Atlas repaints immediately.
+document.getElementById('console-tabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('.console-tab'); if (!btn) return;
+  const tab = btn.dataset.tab;
+  document.querySelectorAll('.console-tab').forEach((t) => t.classList.toggle('active', t === btn));
+  document.getElementById('log').classList.toggle('active', tab === 'log');
+  document.getElementById('atlas-pane').classList.toggle('active', tab === 'atlas');
+  if (tab === 'atlas') updateAtlasDebug();
+});
 
 // Source sub-rect in the atlas video for a node, from TD's reported packing.
 // Each tile can be a different size; TD sends [x,y,w,h] as fractions of the
